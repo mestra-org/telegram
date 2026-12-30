@@ -26,9 +26,11 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/l10n"
 	"go.mau.fi/util/ptr"
 	"go.mau.fi/zerozap"
 	"go.uber.org/zap"
+	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 
@@ -52,58 +54,96 @@ const (
 
 var (
 	ErrInvalidPassword = bridgev2.RespError{
-		ErrCode:    "FI.MAU.TELEGRAM.INVALID_PASSWORD",
-		Err:        "Invalid password",
-		StatusCode: http.StatusBadRequest,
+		ErrCode:        "FI.MAU.TELEGRAM.INVALID_PASSWORD",
+		Err:            "Invalid password",
+		StatusCode:     http.StatusBadRequest,
+		LoginErrorKind: mautrix.LoginErrorKindUserInput,
 	}
 	ErrPhoneCodeInvalid = bridgev2.RespError{
-		ErrCode:    "FI.MAU.TELEGRAM.PHONE_CODE_INVALID",
-		Err:        "Invalid phone code",
-		StatusCode: http.StatusBadRequest,
+		ErrCode:        "FI.MAU.TELEGRAM.PHONE_CODE_INVALID",
+		Err:            "Invalid phone code",
+		StatusCode:     http.StatusBadRequest,
+		LoginErrorKind: mautrix.LoginErrorKindUserInput,
 	}
 	ErrSignUpNotSupported = bridgev2.RespError{
-		ErrCode:    "FI.MAU.TELEGRAM.SIGN_UP_NOT_SUPPORTED",
-		Err:        "New account creation is not supported",
-		StatusCode: http.StatusBadRequest,
+		ErrCode:        "FI.MAU.TELEGRAM.SIGN_UP_NOT_SUPPORTED",
+		Err:            "New account creation is not supported",
+		StatusCode:     http.StatusBadRequest,
+		LoginErrorKind: mautrix.LoginErrorKindUserAccount,
 	}
 	ErrLoginEmailRequired = bridgev2.RespError{
-		ErrCode:    "FI.MAU.TELEGRAM.LOGIN_EMAIL_REQUIRED",
-		Err:        "Telegram requires setting up a login email, please log in with a QR code instead",
-		StatusCode: http.StatusBadRequest,
+		ErrCode:        "FI.MAU.TELEGRAM.LOGIN_EMAIL_REQUIRED",
+		Err:            "Telegram requires setting up a login email, please log in with a QR code instead",
+		StatusCode:     http.StatusBadRequest,
+		LoginErrorKind: mautrix.LoginErrorKindUnsupported,
 	}
 	ErrPhoneNumberNotProvided = bridgev2.RespError{
-		ErrCode:    "FI.MAU.TELEGRAM.PHONE_NUMBER_NOT_PROVIDED",
-		Err:        "Phone number not provided",
-		StatusCode: http.StatusBadRequest,
+		ErrCode:        "FI.MAU.TELEGRAM.PHONE_NUMBER_NOT_PROVIDED",
+		Err:            "Phone number not provided",
+		StatusCode:     http.StatusBadRequest,
+		LoginErrorKind: mautrix.LoginErrorKindUserInput,
 	}
 	ErrPasswordNotProvided = bridgev2.RespError{
-		ErrCode:    "FI.MAU.TELEGRAM.PASSWORD_NOT_PROVIDED",
-		Err:        "Password not provided",
-		StatusCode: http.StatusBadRequest,
+		ErrCode:        "FI.MAU.TELEGRAM.PASSWORD_NOT_PROVIDED",
+		Err:            "Password not provided",
+		StatusCode:     http.StatusBadRequest,
+		LoginErrorKind: mautrix.LoginErrorKindUserInput,
 	}
-	ErrLoginTimedOut = bridgev2.RespError{
-		ErrCode:    "FI.MAU.TELEGRAM.LOGIN_TIMED_OUT",
-		Err:        "The login process timed out, please start over",
-		StatusCode: http.StatusGone,
-	}
+	ErrLoginTimedOut = bridgev2.ErrLoginTimedOut.WithMessage("The login process timed out, please start over")
 )
 
-func loginRespError(err error) error {
+func loginRespError(ctx context.Context, err error) error {
+	mapped := telegramRespError(ctx, err)
+	if respErr, ok := mapped.(bridgev2.RespError); ok {
+		if tgErr, ok := tgerr.As(err); ok {
+			return respErr.WithLoginErrorKind(loginErrorKind(tgErr))
+		}
+	}
+	return mapped
+}
+
+func telegramRespError(ctx context.Context, err error) error {
 	tgErr, ok := tgerr.As(err)
 	if !ok {
 		return err
 	}
-	statusCode := tgErr.Code
+	zerolog.Ctx(ctx).Err(err).Msg("Telegram request failed")
+	var mapped bridgev2.RespError
 	switch {
-	case tgErr.Code == 420 || strings.HasSuffix(tgErr.Type, "_FLOOD"):
-		statusCode = http.StatusTooManyRequests
-	case tgErr.Code < 400 || tgErr.Code >= 500:
-		return err
+	case isFloodError(tgErr):
+		mapped = bridgev2.RespError(mautrix.MLimitExceeded.WithMessage(humanise.Error(err)).WithStatus(http.StatusBadRequest))
+	case tgErr.Code >= 400 && tgErr.Code < 500:
+		statusCode := http.StatusBadRequest
+		if tgErr.Code == http.StatusForbidden {
+			statusCode = http.StatusForbidden
+		}
+		mapped = bridgev2.RespError{
+			ErrCode:    "FI.MAU.TELEGRAM." + tgErr.Type,
+			Err:        humanise.Error(err),
+			StatusCode: statusCode,
+		}
+	default:
+		mapped = bridgev2.RespError(mautrix.MUnknown.WithMessage("Telegram returned an internal error"))
 	}
-	return bridgev2.RespError{
-		ErrCode:    "FI.MAU.TELEGRAM." + tgErr.Type,
-		Err:        humanise.Error(err),
-		StatusCode: statusCode,
+	return mapped.WithInternalError(err)
+}
+
+func isFloodError(tgErr *tgerr.Error) bool {
+	return tgErr.Code == 420 || strings.HasSuffix(tgErr.Type, "_FLOOD")
+}
+
+func loginErrorKind(tgErr *tgerr.Error) mautrix.LoginErrorKind {
+	if isFloodError(tgErr) {
+		return mautrix.LoginErrorKindRemoteLimit
+	}
+	switch tgErr.Type {
+	case "PHONE_NUMBER_INVALID", "PHONE_CODE_INVALID", "PHONE_CODE_EMPTY", "PHONE_CODE_EXPIRED",
+		"PASSWORD_HASH_INVALID", "ACCESS_TOKEN_INVALID", "ACCESS_TOKEN_EXPIRED":
+		return mautrix.LoginErrorKindUserInput
+	case "PHONE_NUMBER_BANNED", "PHONE_NUMBER_UNOCCUPIED", "USER_DEACTIVATED", "USER_DEACTIVATED_BAN":
+		return mautrix.LoginErrorKindUserAccount
+	default:
+		return ""
 	}
 }
 
@@ -117,23 +157,23 @@ func loginContextError(ctx context.Context) error {
 func (tc *TelegramConnector) GetLoginFlows() []bridgev2.LoginFlow {
 	return []bridgev2.LoginFlow{
 		{
-			Name:        "Phone Number",
-			Description: "Login using your Telegram phone number",
+			Name:        msgFlowPhoneName.Message(),
+			Description: msgFlowPhoneDescription.Message(),
 			ID:          LoginFlowIDPhone,
 		},
 		{
-			Name:        "QR Code",
-			Description: "Login by scanning a QR code from your phone",
+			Name:        msgFlowQRName.Message(),
+			Description: msgFlowQRDescription.Message(),
 			ID:          LoginFlowIDQR,
 		},
 		{
-			Name:        "Bot token",
-			Description: "Log in as a bot using the bot token provided by BotFather",
+			Name:        msgFlowBotName.Message(),
+			Description: msgFlowBotDescription.Message(),
 			ID:          LoginFlowIDBotToken,
 		},
 		{
-			Name:        "Manual",
-			Description: "Log in using existing session credentials (advanced, do not use)",
+			Name:        msgFlowManualName.Message(),
+			Description: msgFlowManualDescription.Message(),
 			ID:          LoginFlowIDManual,
 		},
 	}
@@ -155,7 +195,7 @@ func (tc *TelegramConnector) CreateLogin(ctx context.Context, user *bridgev2.Use
 	case LoginFlowIDManual:
 		return &ManualLogin{baseLogin: bl}, nil
 	default:
-		return nil, fmt.Errorf("unknown flow ID %s", flowID)
+		return nil, fmt.Errorf("%w: %s", bridgev2.ErrInvalidLoginFlowID, flowID)
 	}
 }
 
@@ -181,7 +221,7 @@ func (bl *baseLogin) makeClient(ctx context.Context, dispatcher *tg.UpdateDispat
 	if dispatcher == nil {
 		dispatcher = ptr.Ptr(tg.NewUpdateDispatcher())
 	}
-	resolver, err := GetProxyResolver(bl.main.Config.ProxyConfig)
+	resolver, err := bl.main.newProxyResolver("login")
 	if err != nil {
 		return err
 	}
@@ -215,7 +255,7 @@ func (bl *baseLogin) makeClient(ctx context.Context, dispatcher *tg.UpdateDispat
 	connErr, ctxErr := connectResult.Get(ctx)
 	if connErr != nil {
 		bl.Cancel()
-		return err
+		return loginRespError(ctx, fmt.Errorf("failed to connect to Telegram: %w", connErr))
 	} else if ctxErr != nil {
 		bl.Cancel()
 		return ctxErr
@@ -226,12 +266,13 @@ func (bl *baseLogin) makeClient(ctx context.Context, dispatcher *tg.UpdateDispat
 var passwordLoginStep = &bridgev2.LoginStep{
 	Type:         bridgev2.LoginStepTypeUserInput,
 	StepID:       LoginStepIDPassword,
-	Instructions: "You have two-factor authentication enabled.",
+	Instructions: msgStepPasswordInstructions.Message(),
 	UserInputParams: &bridgev2.LoginUserInputParams{
 		Fields: []bridgev2.LoginInputDataField{{
-			Type: bridgev2.LoginInputFieldTypePassword,
-			ID:   LoginStepIDPassword,
-			Name: "Password",
+			Type:           bridgev2.LoginInputFieldTypePassword,
+			ID:             LoginStepIDPassword,
+			Name:           msgFieldPasswordName.Message(),
+			AutofillDomain: "telegram.org",
 		}},
 	},
 }
@@ -239,12 +280,13 @@ var passwordLoginStep = &bridgev2.LoginStep{
 var passwordIncorrectLoginStep = &bridgev2.LoginStep{
 	Type:         bridgev2.LoginStepTypeUserInput,
 	StepID:       LoginStepIDPasswordIncorrect,
-	Instructions: "Incorrect password, please try again. Use the official Telegram app to reset your password if you've forgotten it.",
+	Instructions: msgStepPasswordIncorrectInstructions.Message(),
 	UserInputParams: &bridgev2.LoginUserInputParams{
 		Fields: []bridgev2.LoginInputDataField{{
-			Type: bridgev2.LoginInputFieldTypePassword,
-			ID:   LoginStepIDPassword,
-			Name: "Password",
+			Type:           bridgev2.LoginInputFieldTypePassword,
+			ID:             LoginStepIDPassword,
+			Name:           msgFieldPasswordName.Message(),
+			AutofillDomain: "telegram.org",
 		}},
 	},
 }
@@ -261,7 +303,7 @@ func (bl *baseLogin) submitPassword(ctx context.Context, password, loginPhone st
 			return passwordIncorrectLoginStep, nil
 		}
 		bl.Cancel()
-		return nil, loginRespError(fmt.Errorf("failed to submit password: %w", err))
+		return nil, loginRespError(ctx, fmt.Errorf("failed to submit password: %w", err))
 	}
 	return bl.finalizeLogin(ctx, authorization, &UserLoginMetadata{LoginPhone: loginPhone})
 }
@@ -280,7 +322,7 @@ func (bl *baseLogin) finalizeLogin(
 		self, err = bl.client.Self(ctx)
 		if err != nil {
 			bl.Cancel()
-			return nil, fmt.Errorf("failed to get self: %w", err)
+			return nil, loginRespError(ctx, fmt.Errorf("failed to get self: %w", err))
 		}
 	}
 	bl.Cancel()
@@ -354,7 +396,7 @@ func (bl *baseLogin) finalizeLogin(
 	return &bridgev2.LoginStep{
 		Type:         bridgev2.LoginStepTypeComplete,
 		StepID:       LoginStepIDComplete,
-		Instructions: fmt.Sprintf("Successfully logged in as %s (`%d`)", ul.RemoteName, self.ID),
+		Instructions: msgStepCompleteInstructions.Render(l10n.Params{"name": ul.RemoteName, "id": self.ID}),
 		CompleteParams: &bridgev2.LoginCompleteParams{
 			UserLoginID: ul.ID,
 			UserLogin:   ul,

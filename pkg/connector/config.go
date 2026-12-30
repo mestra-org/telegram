@@ -76,12 +76,15 @@ type TelegramConfig struct {
 	} `yaml:"ping"`
 
 	ProxyConfig ProxyConfig `yaml:"proxy"`
+	ProxyDCs    []int       `yaml:"proxy_dcs"`
 
 	Sync struct {
-		UpdateLimit int  `yaml:"update_limit"`
-		CreateLimit int  `yaml:"create_limit"`
-		LoginLimit  int  `yaml:"login_sync_limit"`
-		DirectChats bool `yaml:"direct_chats"`
+		UpdateLimit      int  `yaml:"update_limit"`
+		CreateLimit      int  `yaml:"create_limit"`
+		LoginLimit       int  `yaml:"login_sync_limit"`
+		DirectChats      bool `yaml:"direct_chats"`
+		TopicUpdateLimit int  `yaml:"topic_update_limit"`
+		TopicCreateLimit int  `yaml:"topic_create_limit"`
 	} `yaml:"sync"`
 
 	Takeout struct {
@@ -93,6 +96,7 @@ type TelegramConfig struct {
 	ContactAvatars                       bool                `yaml:"contact_avatars"`
 	ContactNames                         bool                `yaml:"contact_names"`
 	MaxMemberCount                       int                 `yaml:"max_member_count"`
+	MaxTelegramDelete                    int                 `yaml:"max_telegram_delete"`
 	AlwaysCustomEmojiReaction            bool                `yaml:"always_custom_emoji_reaction"`
 	SavedMessagesAvatar                  id.ContentURIString `yaml:"saved_message_avatar"`
 	AlwaysTombstoneOnSupergroupMigration bool                `yaml:"always_tombstone_on_supergroup_migration"`
@@ -100,12 +104,17 @@ type TelegramConfig struct {
 	DisableViewOnce                      bool                `yaml:"disable_view_once"`
 	VideoURLPreviewAsFile                bool                `yaml:"video_url_preview_as_file"`
 	BridgeCommunities                    bool                `yaml:"bridge_communities"`
+	ExtEvPolls                           bool                `yaml:"extev_polls"`
 	DisplaynameTemplate                  string              `yaml:"displayname_template"`
 	displaynameTemplate                  *template.Template  `yaml:"-"`
 }
 
 func (c TelegramConfig) ShouldBridge(participantCount int) bool {
 	return c.MaxMemberCount < 0 || participantCount <= c.MaxMemberCount
+}
+
+func (c TelegramConfig) ShouldBridgeDeletion(deletedMessageCount int) bool {
+	return c.MaxTelegramDelete < 0 || deletedMessageCount <= c.MaxTelegramDelete
 }
 
 type DisplaynameParams struct {
@@ -176,16 +185,20 @@ func upgradeConfig(helper up.Helper) {
 	helper.Copy(up.Str|up.Null, "proxy", "address")
 	helper.Copy(up.Str|up.Null, "proxy", "username")
 	helper.Copy(up.Str|up.Null, "proxy", "password")
+	helper.Copy(up.List, "proxy_dcs")
 	helper.Copy(up.Int, "sync", "update_limit")
 	helper.Copy(up.Int, "sync", "create_limit")
 	helper.Copy(up.Int, "sync", "login_sync_limit")
 	helper.Copy(up.Bool, "sync", "direct_chats")
+	helper.Copy(up.Int, "sync", "topic_update_limit")
+	helper.Copy(up.Int, "sync", "topic_create_limit")
 	helper.Copy(up.Bool, "takeout", "dialog_sync")
 	helper.Copy(up.Bool, "takeout", "forward_backfill")
 	helper.Copy(up.Bool, "takeout", "backward_backfill")
 	helper.Copy(up.Bool, "contact_avatars")
 	helper.Copy(up.Bool, "contact_names")
 	helper.Copy(up.Int, "max_member_count")
+	helper.Copy(up.Int, "max_telegram_delete")
 	helper.Copy(up.Bool, "always_custom_emoji_reaction")
 	helper.Copy(up.Str, "saved_message_avatar")
 	helper.Copy(up.Bool, "always_tombstone_on_supergroup_migration")
@@ -193,6 +206,7 @@ func upgradeConfig(helper up.Helper) {
 	helper.Copy(up.Bool, "disable_view_once")
 	helper.Copy(up.Bool, "video_url_preview_as_file")
 	helper.Copy(up.Bool, "bridge_communities")
+	helper.Copy(up.Bool, "extev_polls")
 	helper.Copy(up.Str, "displayname_template")
 }
 

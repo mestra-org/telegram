@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/exfmt"
 	"go.mau.fi/util/exmime"
 	"go.mau.fi/util/ptr"
 	"maunium.net/go/mautrix/bridgev2"
@@ -81,6 +82,15 @@ func mediaHashID(ctx context.Context, m tg.MessageMediaClass) []byte {
 	return nil
 }
 
+func webPageHashURL(m tg.MessageMediaClass) []byte {
+	if mediaWebPage, ok := m.(*tg.MessageMediaWebPage); ok {
+		if webpage, ok := mediaWebPage.Webpage.(*tg.WebPage); ok {
+			return []byte(webpage.URL)
+		}
+	}
+	return nil
+}
+
 func (tc *TelegramClient) mediaToMatrix(
 	ctx context.Context,
 	portal *bridgev2.Portal,
@@ -119,18 +129,37 @@ func (tc *TelegramClient) mediaToMatrix(
 	case tg.MessageMediaGeoTypeID, tg.MessageMediaGeoLiveTypeID, tg.MessageMediaVenueTypeID:
 		return convertLocation(media), nil, nil
 	case tg.MessageMediaPollTypeID:
-		return convertPoll(media), nil, nil
+		return tc.convertPoll(ctx, media), nil, nil
 	case tg.MessageMediaDiceTypeID:
 		return convertDice(media), nil, nil
 	case tg.MessageMediaGameTypeID:
 		return convertGame(media), nil, nil
+	case tg.MessageMediaEmptyTypeID:
+		return nil, nil, nil
 	default:
+		var name string
+		switch media.TypeID() {
+		case tg.MessageMediaToDoTypeID:
+			name = "Checklists"
+		case tg.MessageMediaStoryTypeID:
+			name = "Stories"
+		case tg.MessageMediaInvoiceTypeID:
+			name = "Invoices"
+		case tg.MessageMediaPaidMediaTypeID:
+			name = "Paid media"
+		case tg.MessageMediaGiveawayTypeID, tg.MessageMediaGiveawayResultsTypeID:
+			name = "Giveaways"
+		case tg.MessageMediaVideoStreamTypeID:
+			name = "Live streams"
+		default:
+			name = media.TypeName()
+		}
 		// TODO: support these properly
 		return &bridgev2.ConvertedMessagePart{
 			Type: event.EventMessage,
 			Content: &event.MessageEventContent{
 				MsgType: event.MsgNotice,
-				Body:    fmt.Sprintf("%s are not yet supported. Open Telegram to view.", media.TypeName()),
+				Body:    fmt.Sprintf("%s are not yet supported. Open Telegram to view.", name),
 			},
 			Extra: map[string]any{
 				"fi.mau.telegram.unsupported": true,
@@ -255,6 +284,14 @@ func (tc *TelegramClient) convertToMatrix(
 		ContentURI:  contentURI,
 		ViewLimited: cm.Parts[0].Content.BeeperViewLimited,
 	}
+	for _, part := range cm.Parts {
+		if part.Type != event.EventUnstablePollStart {
+			continue
+		} else if part.DBMetadata == nil {
+			part.DBMetadata = &MessageMetadata{}
+		}
+		part.DBMetadata.(*MessageMetadata).Poll = &PollMetadata{}
+	}
 
 	if fwd, isForwarded := msg.GetFwdFrom(); isForwarded {
 		err = tc.addForwardHeader(ctx, cm.Parts[0], fwd)
@@ -263,6 +300,233 @@ func (tc *TelegramClient) convertToMatrix(
 		}
 	}
 
+	err = tc.finalizeConvertedMessage(ctx, cm, msg, portal, disappearingSetting)
+
+	return
+}
+
+func (tc *TelegramClient) convertServiceToMatrix(
+	ctx context.Context,
+	portal *bridgev2.Portal,
+	intent bridgev2.MatrixAPI,
+	msg *tg.MessageService,
+) (cm *bridgev2.ConvertedMessage, err error) {
+	switch action := msg.Action.(type) {
+	case *tg.MessageActionTopicCreate:
+		switch msg.PeerID.(type) {
+		case *tg.PeerUser:
+			var mxc id.ContentURIString
+			if emojiID, ok := action.GetIconEmojiID(); ok {
+				customEmojis, err := tc.transferEmojisToMatrix(ctx, []int64{emojiID})
+				if err != nil {
+					return nil, fmt.Errorf("failed to transfer custom emojis for topic create: %w", err)
+				}
+				for _, emoji := range customEmojis {
+					mxc = emoji.EmojiURI
+					break
+				}
+			}
+			content := &event.MessageEventContent{
+				MsgType: event.MsgNotice,
+				Body:    fmt.Sprintf("Created topic %q", action.GetTitle()),
+			}
+			if mxc != "" {
+				content.Format = event.FormatHTML
+				content.FormattedBody = fmt.Sprintf(
+					`Created topic <img data-mx-emoticon src="%s" height="32" width="32" alt="" /> %q`,
+					mxc, html.EscapeString(action.GetTitle()),
+				)
+			}
+			return &bridgev2.ConvertedMessage{
+				Parts: []*bridgev2.ConvertedMessagePart{{
+					Type:    event.EventMessage,
+					Content: content,
+				}},
+			}, nil
+		}
+	case *tg.MessageActionContactSignUp:
+		cm = wrapTextInConvertedContent("Joined Telegram")
+	case *tg.MessageActionScreenshotTaken:
+		cm = wrapTextInConvertedContent("Took a screenshot")
+	case *tg.MessageActionCustomAction:
+		cm = wrapTextInConvertedContent(action.Message)
+	case *tg.MessageActionBoostApply:
+		if action.Boosts > 1 {
+			cm = wrapTextInConvertedContent("Boosted the group %d times", action.Boosts)
+		} else {
+			cm = wrapTextInConvertedContent("Boosted the group")
+		}
+	case *tg.MessageActionSetChatTheme:
+		body := "Changed the chat theme"
+		if theme, ok := action.Theme.(*tg.ChatTheme); ok && theme.Emoticon == "" {
+			body = "Disabled the chat theme"
+		} else if ok {
+			body = fmt.Sprintf("Changed the chat theme to %s", theme.Emoticon)
+		}
+		cm = wrapTextInConvertedContent(body)
+	case *tg.MessageActionSetChatWallPaper:
+		cm = wrapTextInConvertedContent("Set a new wallpaper for this chat")
+	case *tg.MessageActionGiftPremium:
+		cm = wrapTextInConvertedContent(withGiftMessage("Sent a gift: "+premiumMonthsText(action.Days), action.Message))
+	case *tg.MessageActionGiftCode:
+		cm = wrapTextInConvertedContent(withGiftMessage("Sent a gift: "+premiumMonthsText(action.Days), action.Message))
+	case *tg.MessageActionGiftStars:
+		cm = wrapTextInConvertedContent("Sent a gift: " + starsText(int(action.Stars)))
+	case *tg.MessageActionStarGift:
+		body := "Sent a gift"
+		switch gift := action.Gift.(type) {
+		case *tg.StarGift:
+			body = "Sent a gift for " + starsText(int(gift.Stars))
+			if gift.Title != "" {
+				body += ": " + gift.Title
+			}
+		case *tg.StarGiftUnique:
+			body = fmt.Sprintf("Sent a unique collectible item: %s #%d", gift.Title, gift.Num)
+		}
+		cm = wrapTextInConvertedContent(withGiftMessage(body, action.Message))
+	case *tg.MessageActionStarGiftUnique:
+		body := "Unique collectible"
+		if action.Upgrade {
+			body = "Turned the gift into a unique collectible"
+		} else if resale, ok := action.GetResaleAmount(); ok {
+			body = "Sent a gift"
+			if stars, ok := resale.(*tg.StarsAmount); ok {
+				body = "Sent a gift for " + starsText(int(stars.Amount))
+			}
+		} else if action.Transferred {
+			body = "Transferred a gift"
+		}
+		if gift, ok := action.Gift.(*tg.StarGiftUnique); ok {
+			body += fmt.Sprintf(": %s #%d", gift.Title, gift.Num)
+		}
+		cm = wrapTextInConvertedContent(body)
+	case *tg.MessageActionPhoneCall:
+		var body strings.Builder
+		if action.Video {
+			body.WriteString("Video call ")
+		} else {
+			body.WriteString("Call ")
+		}
+		unknown := false
+		switch action.Reason.(type) {
+		case *tg.PhoneCallDiscardReasonMissed:
+			body.WriteString("missed")
+		case *tg.PhoneCallDiscardReasonDisconnect:
+			body.WriteString("disconnected")
+		case *tg.PhoneCallDiscardReasonHangup, nil:
+			body.WriteString("ended")
+		case *tg.PhoneCallDiscardReasonBusy:
+			body.WriteString("rejected")
+		default:
+			unknown = true
+			zerolog.Ctx(ctx).Warn().Stringer("end_reason", action.Reason).Msg("Unknown call end reason")
+		}
+
+		if action.Duration > 0 {
+			body.WriteString(" (")
+			body.WriteString(exfmt.Duration(time.Duration(action.Duration) * time.Second))
+			body.WriteString(")")
+		}
+		if !unknown {
+			cm = wrapTextInConvertedContent(body.String())
+		}
+	case *tg.MessageActionGroupCall:
+		var body string
+		if action.Duration == 0 {
+			body = "Started a video chat"
+		} else {
+			body = fmt.Sprintf("Ended the video chat (%s)", exfmt.Duration(time.Duration(action.Duration)*time.Second))
+		}
+		cm = wrapConvertedContent(&event.MessageEventContent{
+			MsgType: event.MsgNotice,
+			Body:    body,
+			BeeperActionMessage: &event.BeeperActionMessage{
+				Type:     event.BeeperActionMessageCall,
+				CallType: event.BeeperActionMessageCallTypeVideo,
+			},
+		})
+	case *tg.MessageActionInviteToGroupCall:
+		var body, formatted strings.Builder
+		var mentions event.Mentions
+		body.WriteString("Invited ")
+		formatted.WriteString("Invited ")
+		for i, userID := range action.Users {
+			if i > 0 {
+				body.WriteString(", ")
+				formatted.WriteString(", ")
+			}
+
+			if ghost, err := tc.main.Bridge.GetGhostByID(ctx, ids.MakeUserID(userID)); err != nil {
+				return nil, err
+			} else {
+				name := ghost.Name
+				if username, err := tc.main.Store.Username.Get(ctx, ids.PeerTypeUser, userID); err == nil && username != "" {
+					name = "@" + username
+				}
+
+				mentions.UserIDs = append(mentions.UserIDs, ghost.Intent.GetMXID())
+				body.WriteString(name)
+				formatted.WriteString(fmt.Sprintf(`<a href="%s">%s</a>`, ghost.Intent.GetMXID().URI().MatrixToURL(), html.EscapeString(name)))
+			}
+		}
+		body.WriteString(" to the video chat")
+		formatted.WriteString(" to the video chat")
+		cm = wrapConvertedContent(&event.MessageEventContent{
+			MsgType:       event.MsgNotice,
+			Body:          body.String(),
+			Format:        event.FormatHTML,
+			FormattedBody: formatted.String(),
+			Mentions:      &mentions,
+		})
+	case *tg.MessageActionGroupCallScheduled:
+		start := time.Unix(int64(action.ScheduleDate), 0)
+		cm = wrapConvertedContent(&event.MessageEventContent{
+			MsgType: event.MsgNotice,
+			Body:    fmt.Sprintf("Video chat scheduled for %s", start.Format("Jan 2, 15:04")),
+			BeeperActionMessage: &event.BeeperActionMessage{
+				Type:     "call_scheduled",
+				CallType: event.BeeperActionMessageCallTypeVideo,
+			},
+		})
+	}
+	if cm == nil {
+		zerolog.Ctx(ctx).Debug().Str("action_type", msg.Action.TypeName()).Msg("Unsupported service message")
+		return &bridgev2.ConvertedMessage{
+			Parts: []*bridgev2.ConvertedMessagePart{{
+				Type:       event.EventMessage,
+				Content:    &event.MessageEventContent{},
+				DontBridge: true,
+			}},
+		}, nil
+	}
+	err = tc.finalizeConvertedMessage(ctx, cm, msg, portal, nil)
+	return
+}
+
+func wrapTextInConvertedContent(body string, args ...any) *bridgev2.ConvertedMessage {
+	if len(args) > 0 {
+		body = fmt.Sprintf(body, args...)
+	}
+	return wrapConvertedContent(&event.MessageEventContent{MsgType: event.MsgNotice, Body: body})
+}
+
+func wrapConvertedContent(content *event.MessageEventContent) *bridgev2.ConvertedMessage {
+	return &bridgev2.ConvertedMessage{
+		Parts: []*bridgev2.ConvertedMessagePart{{
+			Type:    event.EventMessage,
+			Content: content,
+		}},
+	}
+}
+
+func (tc *TelegramClient) finalizeConvertedMessage(
+	ctx context.Context,
+	cm *bridgev2.ConvertedMessage,
+	msg baseTGMessage,
+	portal *bridgev2.Portal,
+	disappearingSetting *database.DisappearingSetting,
+) error {
+	log := zerolog.Ctx(ctx)
 	if replyTo, ok := msg.GetReplyTo(); ok {
 		switch replyTo := replyTo.(type) {
 		case *tg.MessageReplyHeader:
@@ -274,17 +538,36 @@ func (tc *TelegramClient) convertToMatrix(
 					cm.ReplyTo.MessageID = ids.MakeMessageID(portal.PortalKey, replyTo.ReplyToMsgID)
 				}
 			}
+			_, isUser := msg.GetPeerID().(*tg.PeerUser)
+			if isUser && replyTo.ForumTopic {
+				cm.ThreadRoot = ptr.Ptr(ids.MakeMessageID(portal.PortalKey, cmp.Or(replyTo.ReplyToTopID, replyTo.ReplyToMsgID)))
+			}
+			var sourceText, sourceHTML string
+			replyPeer, hasReplyPeer := replyTo.GetReplyToPeerID()
+			replyFrom, hasReplyFrom := replyTo.GetReplyFrom()
+			if hasReplyFrom || (hasReplyPeer && tc.makePortalKeyFromPeer(replyPeer, 0) != tc.makePortalKeyFromPeer(msg.GetPeerID(), 0)) {
+				if !hasReplyFrom {
+					replyFrom = tg.MessageFwdHeader{FromID: replyPeer}
+				}
+				name, nameHTML, err := tc.getFwdHeaderSource(ctx, replyFrom)
+				if err != nil {
+					return fmt.Errorf("failed to get reply source: %w", err)
+				}
+				sourceText, sourceHTML = "In reply to "+name, "In reply to "+nameHTML
+			}
+			var quoteHTML string
 			if replyTo.Quote {
 				parsedQuote := tc.parseBodyAndHTML(ctx, replyTo.QuoteText, replyTo.QuoteEntities)
 				parsedQuote.EnsureHasHTML()
-				existingPart := cm.Parts[0]
-				existingPart.Content.EnsureHasHTML()
-				existingPart.Content.FormattedBody = fmt.Sprintf(
-					"<blockquote data-telegram-partial-reply>%s</blockquote>%s",
-					parsedQuote.FormattedBody,
-					existingPart.Content.FormattedBody,
-				)
+				quoteHTML = parsedQuote.FormattedBody
 			}
+			addReplyContext(cm.Parts[0], sourceText, sourceHTML, quoteHTML)
+		case *tg.MessageReplyStoryHeader:
+			name, nameHTML, err := tc.getFwdHeaderSource(ctx, tg.MessageFwdHeader{FromID: replyTo.Peer})
+			if err != nil {
+				return fmt.Errorf("failed to get story reply source: %w", err)
+			}
+			addReplyContext(cm.Parts[0], "In reply to a story by "+name, "In reply to a story by "+nameHTML, "")
 		default:
 			log.Warn().Type("reply_to", replyTo).Msg("unhandled reply to type")
 		}
@@ -308,29 +591,64 @@ func (tc *TelegramClient) convertToMatrix(
 			Timer: time.Duration(ttl) * time.Second,
 		}
 	}
-
-	return
+	return nil
 }
 
-func getMessageLink(msg *tg.Message) string {
+func getMessageLink(msg baseTGMessage) string {
 	var chatID int64
-	switch peer := msg.PeerID.(type) {
-	case *tg.PeerChat:
-		chatID = peer.ChatID
+	switch peer := msg.GetPeerID().(type) {
 	case *tg.PeerChannel:
 		chatID = peer.ChannelID
 	default: // also PeerUser
 		return ""
 	}
-	topicID := rawGetTopicID(msg.ReplyTo)
-	if topicID > 0 {
-		return fmt.Sprintf("https://t.me/c/%d/%d/%d", chatID, topicID, msg.ID)
+	replyTo, ok := msg.GetReplyTo()
+	if ok {
+		topicID := rawGetTopicID(replyTo)
+		if topicID > 0 {
+			return fmt.Sprintf("https://t.me/c/%d/%d/%d", chatID, topicID, msg.GetID())
+		}
 	}
-	return fmt.Sprintf("https://t.me/c/%d/%d", chatID, msg.ID)
+	return fmt.Sprintf("https://t.me/c/%d/%d", chatID, msg.GetID())
 }
 
-func (tc *TelegramClient) addForwardHeader(ctx context.Context, part *bridgev2.ConvertedMessagePart, fwd tg.MessageFwdHeader) error {
-	var fwdFromText, fwdFromHTML string
+func prepareMediaForCaption(part *bridgev2.ConvertedMessagePart) {
+	if part.Type == event.EventSticker {
+		part.Type = event.EventMessage
+		part.Content.MsgType = event.MsgImage
+	}
+	if part.Content.MsgType.IsMedia() {
+		if part.Content.FileName == "" {
+			part.Content.FileName = part.Content.Body
+		}
+		if part.Content.Body == part.Content.FileName {
+			part.Content.Body = ""
+		}
+	}
+}
+
+func addReplyContext(part *bridgev2.ConvertedMessagePart, sourceText, sourceHTML, quoteHTML string) {
+	if sourceText == "" && quoteHTML == "" {
+		return
+	}
+	if sourceText != "" {
+		prepareMediaForCaption(part)
+	}
+	part.Content.EnsureHasHTML()
+	if quoteHTML != "" {
+		if sourceHTML != "" {
+			quoteHTML = fmt.Sprintf("%s:<br>%s", sourceHTML, quoteHTML)
+		}
+		part.Content.FormattedBody = fmt.Sprintf("<blockquote data-telegram-partial-reply>%s</blockquote>%s", quoteHTML, part.Content.FormattedBody)
+	} else {
+		part.Content.FormattedBody = fmt.Sprintf("<blockquote>%s</blockquote>%s", sourceHTML, part.Content.FormattedBody)
+	}
+	if sourceText != "" {
+		part.Content.Body = strings.TrimSpace(fmt.Sprintf("%s\n\n%s", sourceText, part.Content.Body))
+	}
+}
+
+func (tc *TelegramClient) getFwdHeaderSource(ctx context.Context, fwd tg.MessageFwdHeader) (fwdFromText, fwdFromHTML string, err error) {
 	switch from := fwd.FromID.(type) {
 	case *tg.PeerUser:
 		user := tc.main.Bridge.GetCachedUserLoginByID(ids.MakeUserLoginID(from.UserID))
@@ -339,7 +657,7 @@ func (tc *TelegramClient) addForwardHeader(ctx context.Context, part *bridgev2.C
 			mxid = user.UserMXID
 			fwdFromText = cmp.Or(user.RemoteName, user.UserMXID.String())
 		} else if ghost, err := tc.main.Bridge.GetGhostByID(ctx, ids.MakeUserID(from.UserID)); err != nil {
-			return err
+			return "", "", err
 		} else {
 			if ghost.Name == "" {
 				info, err := tc.GetUserInfo(ctx, ghost)
@@ -366,7 +684,7 @@ func (tc *TelegramClient) addForwardHeader(ctx context.Context, part *bridgev2.C
 		}
 		portal, err := tc.main.Bridge.GetExistingPortalByKey(ctx, tc.makePortalKeyFromPeer(from, 0))
 		if err != nil {
-			return err
+			return "", "", err
 		} else if portal != nil && portal.MXID != "" {
 			fwdFromText = cmp.Or(portal.Name, fwd.FromName, unknownType)
 			fwdFromHTML = fmt.Sprintf(
@@ -384,7 +702,7 @@ func (tc *TelegramClient) addForwardHeader(ctx context.Context, part *bridgev2.C
 		if channelID != 0 && fwdFromText == unknownType {
 			ghost, err := tc.main.Bridge.GetExistingGhostByID(ctx, ids.MakeChannelUserID(channelID))
 			if err != nil {
-				return err
+				return "", "", err
 			} else if ghost != nil && ghost.Name != "" {
 				fwdFromText = ghost.Name
 				fwdFromHTML = fmt.Sprintf(
@@ -404,15 +722,16 @@ func (tc *TelegramClient) addForwardHeader(ctx context.Context, part *bridgev2.C
 		fwdFromText = "unknown source"
 		fwdFromHTML = fwdFromText
 	}
+	return
+}
 
-	if part.Content.MsgType.IsMedia() {
-		if part.Content.FileName == "" {
-			part.Content.FileName = part.Content.Body
-		}
-		if part.Content.Body == part.Content.FileName {
-			part.Content.Body = ""
-		}
+func (tc *TelegramClient) addForwardHeader(ctx context.Context, part *bridgev2.ConvertedMessagePart, fwd tg.MessageFwdHeader) error {
+	fwdFromText, fwdFromHTML, err := tc.getFwdHeaderSource(ctx, fwd)
+	if err != nil {
+		return err
 	}
+
+	prepareMediaForCaption(part)
 
 	part.Content.EnsureHasHTML()
 	existingBodyLines := strings.Split(part.Content.Body, "\n")
@@ -565,8 +884,17 @@ func (tc *TelegramClient) convertMediaRequiringUpload(
 				if ttl == telegramViewOnceTTL {
 					if tc.main.Config.DisableViewOnce {
 						typeName := "photo"
-						if msgMedia.TypeID() == tg.MessageMediaDocumentTypeID {
-							typeName = "file"
+						if doc, ok := msgMedia.(*tg.MessageMediaDocument); ok {
+							switch {
+							case doc.Voice:
+								typeName = "voice message"
+							case doc.Round:
+								typeName = "video message"
+							case doc.Video:
+								typeName = "video"
+							default:
+								typeName = "file"
+							}
 						}
 						converted = &bridgev2.ConvertedMessagePart{
 							Type: event.EventMessage,
@@ -734,10 +1062,11 @@ func (tc *TelegramClient) convertMediaRequiringUpload(
 			// Strip filename so that we never render the caption
 			content.FileName = ""
 
-			if tc.main.Config.AnimatedSticker.Target == "webm" || (isVideo && !tc.main.Config.AnimatedSticker.ConvertFromWebm) {
+			stickerCfg := &tc.main.Config.AnimatedSticker
+			if stickerCfg.TargetMime(document.MimeType) == "video/webm" || (isVideo && (!stickerCfg.ConvertFromWebm || stickerCfg.Target == "webm")) {
 				isVideoGif = true
+				content.MsgType = event.MsgVideo
 				extraInfo["fi.mau.telegram.animated_sticker"] = true
-				transferer.WithMIMEType("video/webm")
 			} else {
 				eventType = event.EventSticker
 				content.MsgType = "" // Strip the msgtype since that doesn't apply for stickers
@@ -958,27 +1287,66 @@ func convertLocation(media tg.MessageMediaClass) *bridgev2.ConvertedMessagePart 
 	}
 }
 
-func convertPoll(media tg.MessageMediaClass) *bridgev2.ConvertedMessagePart {
-	// TODO (PLAT-25224) make this richer in the future once megabridge has support for polls
-
+func (tc *TelegramClient) convertPoll(ctx context.Context, media tg.MessageMediaClass) *bridgev2.ConvertedMessagePart {
 	poll := media.(*tg.MessageMediaPoll)
+	question, questionHTML := tc.telegramToMatrixText(ctx, poll.Poll.Question)
 	var textAnswers []string
 	var htmlAnswers strings.Builder
+	msc3381Answers := make([]event.PollOption, 0, len(poll.Poll.Answers))
 	for i, opt := range poll.Poll.Answers {
-		text := opt.GetText()
+		text, html := tc.telegramToMatrixText(ctx, opt.GetText())
 		textAnswers = append(textAnswers, fmt.Sprintf("%d. %s", i+1, text.Text))
-		htmlAnswers.WriteString(fmt.Sprintf("<li>%s</li>", text.Text))
+		htmlAnswers.WriteString(fmt.Sprintf("<li>%s</li>", html))
+		if answer, ok := opt.(*tg.PollAnswer); ok {
+			msc3381Answers = append(msc3381Answers, event.PollOption{
+				ID:             telegramToMatrixAnswerID(nil, answer.Option),
+				MSC1767Message: text,
+			})
+		}
 	}
 
-	return &bridgev2.ConvertedMessagePart{
+	part := &bridgev2.ConvertedMessagePart{
 		Type: event.EventMessage,
 		Content: &event.MessageEventContent{
 			MsgType:       event.MsgText,
-			Body:          fmt.Sprintf("Poll: %s\n%s\nOpen the Telegram app to vote.", poll.Poll.Question.Text, strings.Join(textAnswers, "\n")),
+			Body:          fmt.Sprintf("Poll: %s\n%s\nOpen the Telegram app to vote.", question.Text, strings.Join(textAnswers, "\n")),
 			Format:        event.FormatHTML,
-			FormattedBody: fmt.Sprintf(`<strong>Poll</strong>: %s<ol>%s</ol>Open the Telegram app to vote.`, poll.Poll.Question.Text, htmlAnswers.String()),
+			FormattedBody: fmt.Sprintf(`<strong>Poll</strong>: %s<ol>%s</ol>Open the Telegram app to vote.`, questionHTML, htmlAnswers.String()),
 		},
 	}
+	if !tc.main.Config.ExtEvPolls || tc.metadata.IsBot || len(msc3381Answers) != len(poll.Poll.Answers) {
+		return part
+	}
+	maxSelections := 1
+	if poll.Poll.MultipleChoice {
+		maxSelections = len(msc3381Answers)
+	}
+	kind := "org.matrix.msc3381.poll.disclosed"
+	if poll.Poll.HideResultsUntilClose {
+		kind = "org.matrix.msc3381.poll.undisclosed"
+	}
+	part.Type = event.EventUnstablePollStart
+	part.Extra = map[string]any{
+		"org.matrix.msc3381.poll.start": &event.PollStart{
+			Kind:          kind,
+			MaxSelections: maxSelections,
+			Question:      question,
+			Answers:       msc3381Answers,
+		},
+	}
+	return part
+}
+
+func (tc *TelegramClient) telegramToMatrixText(ctx context.Context, text tg.TextWithEntities) (msg event.MSC1767Message, html string) {
+	content := tc.parseBodyAndHTML(ctx, text.Text, text.Entities)
+	msg.Text = content.Body
+	if content.Format == event.FormatHTML && content.FormattedBody != "" {
+		msg.HTML = content.FormattedBody
+		html = content.FormattedBody
+	} else {
+		html = event.TextToHTML(content.Body)
+	}
+	return
 }
 
 func convertDice(media tg.MessageMediaClass) *bridgev2.ConvertedMessagePart {
@@ -1069,12 +1437,19 @@ func (tc *TelegramClient) convertUserProfilePhoto(ctx context.Context, user *tg.
 	}
 
 	if tc.main.useDirectMedia {
-		mediaID, err := ids.DirectMediaInfo{
+		info := ids.DirectMediaInfo{
 			PeerType: ids.PeerTypeUser,
 			PeerID:   user.ID,
 			UserID:   tc.telegramUserID,
 			ID:       photo.PhotoID,
-		}.AsMediaID()
+		}
+		if accessHash, ok := user.GetAccessHash(); ok && user.Min {
+			info.PeerType = ids.FakePeerTypeMinUser
+			if !tc.metadata.IsBot {
+				info.MessageID = accessHash
+			}
+		}
+		mediaID, err := info.AsMediaID()
 		if err != nil {
 			return nil, err
 		}

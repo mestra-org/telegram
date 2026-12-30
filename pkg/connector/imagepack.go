@@ -183,17 +183,11 @@ func reencodeImage(data []byte, resizer func(image.Image, int) *image.RGBA, size
 	return buf.Bytes(), "image/png", nil
 }
 
-func convertGIFToWebM(ctx context.Context, data []byte, scaleFilter string) ([]byte, string, error) {
+func convertGIFToWebM(ctx context.Context, data []byte, emoji bool) ([]byte, string, error) {
 	if !ffmpeg.Supported() {
 		return nil, "", fmt.Errorf("ffmpeg is not available")
 	}
-	webmData, err := ffmpeg.ConvertBytes(ctx, data, ".webm", nil, []string{
-		"-vf", scaleFilter,
-		"-c:v", "libvpx-vp9",
-		"-pix_fmt", "yuva420p",
-		"-t", "3",
-		"-f", "webm",
-	}, "image/gif")
+	webmData, err := ffmpeg.ConvertBytes(ctx, data, ".webm", []string{"-f", "gif"}, gifToWebMParams(emoji), "image/gif")
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to convert gif to webm: %w", err)
 	}
@@ -201,10 +195,10 @@ func convertGIFToWebM(ctx context.Context, data []byte, scaleFilter string) ([]b
 }
 
 func normalizeImage(ctx context.Context, data []byte, info *event.FileInfo, emoji bool) (convertedData []byte, convertedMime string, err error) {
+	if info.MimeType == "image/gif" {
+		return convertGIFToWebM(ctx, data, emoji)
+	}
 	if emoji {
-		if info.MimeType == "image/gif" {
-			return convertGIFToWebM(ctx, data, "fps=fps='min(source_fps,30)',scale=100:100:force_original_aspect_ratio=decrease:flags=lanczos,pad=100:100:(ow-iw)/2:(oh-ih)/2:color=0x00000000")
-		}
 		if info.Width == 100 && info.Height == 100 {
 			return data, info.MimeType, nil
 		}
@@ -212,9 +206,6 @@ func normalizeImage(ctx context.Context, data []byte, info *event.FileInfo, emoj
 	} else {
 		if info.Width == 512 || info.Height == 512 {
 			return data, info.MimeType, nil
-		}
-		if info.MimeType == "image/gif" {
-			return convertGIFToWebM(ctx, data, "fps=fps='min(source_fps,30)',scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos")
 		}
 		return reencodeImage(data, resizeSticker, 512)
 	}
@@ -233,7 +224,7 @@ func (tc *TelegramClient) synchronizeEmoji(
 	if img.Info.MimeType == "" {
 		img.Info.MimeType = http.DetectContentType(data)
 	}
-	origWidth, origHeight := img.Info.Width, img.Info.Height
+	origWidth, origHeight, origSize := img.Info.Width, img.Info.Height, len(data)
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to decode image config for %s: %w", shortcode, err)
@@ -278,7 +269,7 @@ func (tc *TelegramClient) synchronizeEmoji(
 			LocationID: store.TelegramFileLocationID(strconv.FormatInt(realDocID, 10)),
 			MXC:        img.URL,
 			MIMEType:   img.Info.MimeType,
-			Size:       len(data),
+			Size:       origSize,
 			Width:      origWidth,
 			Height:     origHeight,
 			Timestamp:  time.Now(),
@@ -665,8 +656,6 @@ func (tc *TelegramClient) stickerSourceFromAttribute(ctx context.Context, docume
 				Int64("pack_id", set.ID).
 				Msg("Failed to get sticker pack by ID to fill info")
 			return nil
-		} else if pack == nil {
-			return nil
 		}
 		shortName = pack.meta.ShortName
 	case *tg.InputStickerSetShortName:
@@ -723,6 +712,8 @@ func (tc *TelegramClient) GetCachedStickerPack(ctx context.Context, shortName st
 			return nil, fmt.Errorf("unexpected response type for MessagesGetStickerSet: %T", resp)
 		}
 		cache = tc.addStickerPackToCache(set, false)
+	} else if cache == nil {
+		return nil, fmt.Errorf("sticker set is invalid")
 	}
 	return cache, nil
 }

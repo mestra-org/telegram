@@ -23,11 +23,18 @@ import (
 	"net/http"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/l10n"
+	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 )
 
 const (
 	LoginStepIDBotToken = "fi.mau.telegram.login.bot_token"
+)
+
+var (
+	ErrInvalidBotToken   = bridgev2.RespError(mautrix.MInvalidParam.WithMessage("Invalid bot token")).WithLoginErrorKind(mautrix.LoginErrorKindUserInput)
+	ErrBotAPIRateLimited = bridgev2.RespError(mautrix.MLimitExceeded.WithMessage("Telegram rate limited the bot token check, please try again later").WithStatus(http.StatusBadRequest)).WithLoginErrorKind(mautrix.LoginErrorKindRemoteLimit)
 )
 
 type BotLogin struct {
@@ -46,13 +53,14 @@ func (bl *BotLogin) Start(ctx context.Context) (*bridgev2.LoginStep, error) {
 	return &bridgev2.LoginStep{
 		Type:         bridgev2.LoginStepTypeUserInput,
 		StepID:       LoginStepIDBotToken,
-		Instructions: "Please enter the bot token you want to log in as",
+		Instructions: msgStepBotTokenInstructions.Message(),
 		UserInputParams: &bridgev2.LoginUserInputParams{
 			Fields: []bridgev2.LoginInputDataField{{
-				Type:    bridgev2.LoginInputFieldTypeToken,
-				ID:      LoginStepIDBotToken,
-				Name:    "Bot token",
-				Pattern: `^\d+:[A-Za-z0-9_-]{35}$`,
+				Type:        bridgev2.LoginInputFieldTypeToken,
+				ID:          LoginStepIDBotToken,
+				Name:        msgFieldBotTokenName.Message(),
+				Pattern:     `^\d+:[A-Za-z0-9_-]{35}$`,
+				Placeholder: l10n.Unlocalized("123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"),
 			}},
 		},
 	}, nil
@@ -63,17 +71,13 @@ func (bl *BotLogin) SubmitUserInput(ctx context.Context, input map[string]string
 	ctx = log.WithContext(ctx)
 
 	botToken := input[LoginStepIDBotToken]
-	dialFunc, err := GetProxyDialFunc(bl.main.Config.ProxyConfig)
+	httpClient, err := bl.main.getBotAPIHTTPClient(ctx)
 	if err != nil {
 		return nil, err
 	}
-	httpClient := &http.Client{
-		Transport: &http.Transport{
-			DialContext: dialFunc,
-		},
-	}
 	err = logoutBotAPI(ctx, botToken, httpClient)
 	if err != nil {
+		log.Err(err).Msg("Failed to log out bot token from bot API")
 		return nil, fmt.Errorf("failed to logout from bot API: %w", err)
 	}
 
@@ -84,7 +88,7 @@ func (bl *BotLogin) SubmitUserInput(ctx context.Context, input map[string]string
 	authorization, err := bl.client.Auth().Bot(ctx, botToken)
 	if err != nil {
 		bl.Cancel()
-		return nil, err
+		return nil, loginRespError(ctx, err)
 	}
 	return bl.finalizeLogin(ctx, authorization, &UserLoginMetadata{IsBot: true})
 }
@@ -110,6 +114,12 @@ func logoutBotAPI(ctx context.Context, token string, client *http.Client) error 
 	if err != nil {
 		return fmt.Errorf("failed to decode response: %w", err)
 	} else if !respData.OK && respData.Description != "Logged out" {
+		switch respData.ErrorCode {
+		case http.StatusUnauthorized, http.StatusNotFound:
+			return fmt.Errorf("%w: response error %d: %s", ErrInvalidBotToken, respData.ErrorCode, respData.Description)
+		case http.StatusTooManyRequests:
+			return fmt.Errorf("%w: response error %d: %s", ErrBotAPIRateLimited, respData.ErrorCode, respData.Description)
+		}
 		return fmt.Errorf("response error %d: %s", respData.ErrorCode, respData.Description)
 	}
 	return nil

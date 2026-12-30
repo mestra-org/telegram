@@ -31,6 +31,7 @@ import (
 	"io"
 	"math"
 	"math/rand/v2"
+	"net/http"
 	"os"
 	"slices"
 	"strconv"
@@ -62,6 +63,7 @@ import (
 	"go.mau.fi/mautrix-telegram/pkg/connector/matrixfmt"
 	"go.mau.fi/mautrix-telegram/pkg/connector/media"
 	"go.mau.fi/mautrix-telegram/pkg/connector/waveform"
+	"go.mau.fi/mautrix-telegram/pkg/gotd/constant"
 	"go.mau.fi/mautrix-telegram/pkg/gotd/telegram/uploader"
 	"go.mau.fi/mautrix-telegram/pkg/gotd/tg"
 	"go.mau.fi/mautrix-telegram/pkg/gotd/tgerr"
@@ -81,11 +83,27 @@ var (
 	_ bridgev2.DeleteChatHandlingNetworkAPI       = (*TelegramClient)(nil)
 	_ bridgev2.RoomNameHandlingNetworkAPI         = (*TelegramClient)(nil)
 	_ bridgev2.RoomAvatarHandlingNetworkAPI       = (*TelegramClient)(nil)
+	_ bridgev2.RoomTopicHandlingNetworkAPI        = (*TelegramClient)(nil)
 	_ bridgev2.MembershipHandlingNetworkAPI       = (*TelegramClient)(nil)
 	_ bridgev2.UserBlockingNetworkAPI             = (*TelegramClient)(nil)
 )
 
 const telegramMediaUploadThreads = 4
+
+func uploadPartSize(size int64) int {
+	partSize := 128 * 1024
+	for partSize < uploader.MaximumPartSize && int64(partSize)*constant.UploadMaxParts < size {
+		partSize *= 2
+	}
+	return partSize
+}
+
+func cancelChatResyncIfAlreadyDone(ctx context.Context, portal *bridgev2.Portal) *bridgev2.EventHandlingResult {
+	if time.Since(portal.Metadata.(*PortalMetadata).LastSync.Time) < 24*time.Hour {
+		return new(bridgev2.EventHandlingResultIgnored)
+	}
+	return nil
+}
 
 func (tc *TelegramClient) HandleMatrixViewingChat(ctx context.Context, msg *bridgev2.MatrixViewingChat) error {
 	if msg.Portal == nil {
@@ -94,13 +112,15 @@ func (tc *TelegramClient) HandleMatrixViewingChat(ctx context.Context, msg *brid
 	_, _, topicID, _ := ids.ParsePortalID(msg.Portal.PortalKey.ID)
 	// TODO sync topic parent space
 	meta := msg.Portal.Metadata.(*PortalMetadata)
-	if (topicID == 0 && !meta.FullSynced) || meta.LastSync.Add(24*time.Hour).Before(time.Now()) {
+	if (topicID == 0 && !meta.FullSynced) || time.Since(meta.LastSync.Time) > 24*time.Hour {
 		tc.userLogin.QueueRemoteEvent(&simplevent.ChatResync{
 			EventMeta: simplevent.EventMeta{
 				Type:      bridgev2.RemoteEventChatResync,
 				PortalKey: msg.Portal.PortalKey,
+
+				PreHandleWithResultFunc: cancelChatResyncIfAlreadyDone,
 			},
-			GetChatInfoFunc: tc.GetChatInfo,
+			GetChatInfoFunc: tc.getChatInfoAndSyncForumTopics,
 		})
 	}
 	err := tc.maybePollForReactions(ctx, msg.Portal)
@@ -229,9 +249,24 @@ func (tc *TelegramClient) pollSponsoredMessage(ctx context.Context, portal *brid
 	return nil
 }
 
+func gifToWebMParams(emoji bool) []string {
+	scaleFilter := "fps=fps='min(source_fps,30)',scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos"
+	if emoji {
+		scaleFilter = "fps=fps='min(source_fps,30)',scale=100:100:force_original_aspect_ratio=decrease:flags=lanczos,pad=100:100:(ow-iw)/2:(oh-ih)/2:color=0x00000000"
+	}
+	return []string{
+		"-vf", scaleFilter,
+		"-c:v", "libvpx-vp9",
+		"-pix_fmt", "yuva420p",
+		"-t", "3",
+		"-f", "webm",
+	}
+}
+
 func (tc *TelegramClient) transferMediaToTelegram(ctx context.Context, content *event.MessageEventContent, sticker, forceRetry, forceDocument bool) (tg.InputMediaClass, error) {
 	var upload tg.InputFileClass
 	info := content.GetInfo()
+	forceFile := !sticker && (forceDocument || content.MsgType == event.MsgFile)
 	if sticker {
 		if origFile, err := tc.findOriginalStickerDocument(ctx, info.BridgedSticker, forceRetry); err != nil {
 			zerolog.Ctx(ctx).Err(err).Msg("Failed to find original sticker document, falling back to reupload")
@@ -241,37 +276,42 @@ func (tc *TelegramClient) transferMediaToTelegram(ctx context.Context, content *
 	}
 	filename := content.GetFileName()
 	err := tc.main.Bridge.Bot.DownloadMediaToFile(ctx, content.URL, content.File, false, func(f *os.File) (err error) {
+		if info.MimeType == "" {
+			header := make([]byte, 512)
+			n, err := f.ReadAt(header, 0)
+			if err != nil && !errors.Is(err, io.EOF) {
+				return fmt.Errorf("%w: failed to read file header for mime type detection: %w", bridgev2.ErrMediaConvertFailed, err)
+			}
+			info.MimeType = http.DetectContentType(header[:n])
+		}
 		uploadFilename := f.Name()
-		if sticker && (info.MimeType == "image/png" || info.MimeType == "image/jpeg") {
-			tempFile, err := os.CreateTemp("", "telegram-sticker-*.webp")
-			if err != nil {
-				return err
-			}
-			defer func() {
-				_ = tempFile.Close()
-				_ = os.Remove(tempFile.Name())
-			}()
+		if sticker && (info.MimeType == "image/webp" || info.MimeType == "video/webm" || info.MimeType == "application/x-tgsticker") {
+			// no conversion necessary
+		} else if sticker && (info.MimeType == "image/png" || info.MimeType == "image/jpeg") {
 			if img, _, err := image.Decode(f); err != nil {
-				return fmt.Errorf("failed to decode sticker image: %w", err)
-			} else if err := webp.Encode(tempFile, img, nil); err != nil {
-				return fmt.Errorf("failed to encode sticker webp image: %w", err)
+				return fmt.Errorf("%w: failed to decode sticker image: %w", bridgev2.ErrMediaConvertFailed, err)
+			} else if err = f.Truncate(0); err != nil {
+				return fmt.Errorf("%w: failed to truncate sticker image file: %w", bridgev2.ErrMediaConvertFailed, err)
+			} else if _, err = f.Seek(0, io.SeekStart); err != nil {
+				return fmt.Errorf("%w: failed to seek sticker image file: %w", bridgev2.ErrMediaConvertFailed, err)
+			} else if err := webp.Encode(f, img, nil); err != nil {
+				return fmt.Errorf("%w: failed to encode sticker webp image: %w", bridgev2.ErrMediaConvertFailed, err)
 			}
-			uploadFilename = tempFile.Name()
 			info.MimeType = "image/webp"
 		} else if sticker && info.MimeType == "video/lottie+json" {
 			uploadFilename, err = media.CompressGZip(f)
 			if err != nil {
-				return fmt.Errorf("failed to compress lottie sticker: %w", err)
+				return fmt.Errorf("%w: failed to compress lottie sticker: %w", bridgev2.ErrMediaConvertFailed, err)
 			}
 			defer os.Remove(uploadFilename)
 			info.MimeType = "application/x-tgsticker"
-		} else if sticker && (info.MimeType != "video/webm" && info.MimeType != "application/x-tgsticker") {
-			uploadFilename, err = ffmpeg.ConvertPath(ctx, uploadFilename, ".webp", []string{}, []string{}, false)
+		} else if sticker && info.MimeType == "image/gif" {
+			uploadFilename, err = ffmpeg.ConvertPath(ctx, uploadFilename, ".webm", []string{"-f", "gif"}, gifToWebMParams(false), false)
 			if err != nil {
-				return fmt.Errorf("failed to convert sticker to webp: %w", err)
+				return fmt.Errorf("%w: failed to convert sticker to webm: %w", bridgev2.ErrMediaConvertFailed, err)
 			}
 			defer os.Remove(uploadFilename)
-			info.MimeType = "image/webp"
+			info.MimeType = "video/webm"
 		} else if cfg, _, err := image.DecodeConfig(f); err != nil {
 			forceDocument = true
 		} else if fileInfo, err := f.Stat(); err != nil {
@@ -293,30 +333,34 @@ func (tc *TelegramClient) transferMediaToTelegram(ctx context.Context, content *
 				aspectRatio > 20 ||
 				cfg.Height+cfg.Width > 10000
 		}
-		if forceDocument && content.MsgType == event.MsgImage && content.BeeperViewLimited != nil {
-			return fmt.Errorf("%w: force_document not allowed", bridgev2.ErrUnsupportedViewLimitedType)
-		}
 		if !forceDocument && content.MsgType == event.MsgImage && content.Info.MimeType == "image/webp" {
 			_, err = f.Seek(0, io.SeekStart)
 			if err != nil {
 				return err
 			}
-			tempFile, err := os.CreateTemp("", "telegram-nonsticker-*.jpeg")
-			if err != nil {
-				return err
-			}
-			defer func() {
-				_ = tempFile.Close()
-				_ = os.Remove(tempFile.Name())
-			}()
 			if img, _, err := image.Decode(f); err != nil {
-				return fmt.Errorf("failed to decode non-sticker webp image: %w", err)
-			} else if err := jpeg.Encode(tempFile, img, nil); err != nil {
-				return fmt.Errorf("failed to encode non-sticker jpeg image: %w", err)
+				zerolog.Ctx(ctx).Debug().Err(err).Msg("Failed to decode non-sticker webp image, sending as file")
+				forceDocument = true
+				forceFile = true
+			} else {
+				tempFile, err := os.CreateTemp("", "telegram-nonsticker-*.jpeg")
+				if err != nil {
+					return err
+				}
+				defer func() {
+					_ = tempFile.Close()
+					_ = os.Remove(tempFile.Name())
+				}()
+				if err := jpeg.Encode(tempFile, img, nil); err != nil {
+					return fmt.Errorf("%w: failed to encode non-sticker jpeg image: %w", bridgev2.ErrMediaConvertFailed, err)
+				}
+				uploadFilename = tempFile.Name()
+				filename += ".jpg"
+				info.MimeType = "image/jpeg"
 			}
-			uploadFilename = tempFile.Name()
-			filename += ".jpg"
-			info.MimeType = "image/jpeg"
+		}
+		if forceDocument && content.MsgType == event.MsgImage && content.BeeperViewLimited != nil {
+			return fmt.Errorf("%w: force_document not allowed", bridgev2.ErrUnsupportedViewLimitedType)
 		}
 		if sticker {
 			filename = "sticker" + exmime.ExtensionFromMimetype(info.MimeType)
@@ -327,13 +371,20 @@ func (tc *TelegramClient) transferMediaToTelegram(ctx context.Context, content *
 			}
 		}
 
+		uploadInfo, err := os.Stat(uploadFilename)
+		if err != nil {
+			return err
+		}
 		upload, err = uploader.NewUploader(tc.client.API()).
 			WithThreads(telegramMediaUploadThreads).
-			WithPartSize(uploader.MaximumPartSize).
+			WithPartSize(uploadPartSize(uploadInfo.Size())).
 			FromPath(ctx, uploadFilename, filename)
-		return
+		return tc.humaniseSendError(err)
 	})
 	if err != nil {
+		if !errors.As(err, new(bridgev2.CallbackError)) {
+			err = fmt.Errorf("%w: %w", bridgev2.ErrMediaDownloadFailed, err)
+		}
 		return nil, fmt.Errorf("failed to download media from Matrix and upload media to Telegram: %w", err)
 	}
 
@@ -376,14 +427,19 @@ func (tc *TelegramClient) transferMediaToTelegram(ctx context.Context, content *
 
 	return &tg.InputMediaUploadedDocument{
 		File:       upload,
+		ForceFile:  forceFile,
 		MimeType:   cmp.Or(info.MimeType, "application/octet-stream"),
 		Attributes: attributes,
 	}, nil
 }
 
 func (tc *TelegramClient) humaniseSendError(err error) error {
-	if err == nil {
-		return nil
+	if err == nil || errors.As(err, new(bridgev2.MessageStatus)) {
+		return err
+	}
+	tgErr, ok := tgerr.As(err)
+	if !ok {
+		return bridgev2.WrapErrorInStatus(err).WithMessage("failed to reach Telegram")
 	}
 	status := bridgev2.WrapErrorInStatus(err).
 		WithErrorReason(event.MessageStatusNetworkError).
@@ -396,20 +452,48 @@ func (tc *TelegramClient) humaniseSendError(err error) error {
 		tg.IsUserBannedInChannel(err),
 		tg.IsChatAdminRequired(err),
 		tg.IsChatRestricted(err),
-		tg.IsChatWriteForbidden(err):
+		tg.IsChatWriteForbidden(err),
+		tg.IsChatGuestSendForbidden(err),
+		tg.IsChatSendMediaForbidden(err),
+		tg.IsChatSendStickersForbidden(err),
+		tg.IsChatSendGifsForbidden(err),
+		tg.IsChatSendPhotosForbidden(err),
+		tg.IsChatSendVideosForbidden(err),
+		tg.IsChatSendVoicesForbidden(err),
+		tg.IsChatSendRoundvideosForbidden(err),
+		tg.IsChatSendAudiosForbidden(err),
+		tg.IsChatSendDocsForbidden(err),
+		tg.IsChatSendPlainForbidden(err),
+		tg.IsChatSendPollForbidden(err),
+		tg.IsVoiceMessagesForbidden(err),
+		tg.IsUserPrivacyRestricted(err),
+		tg.IsPrivacyPremiumRequired(err),
+		tg.IsAllowPaymentRequired(err),
+		tg.IsTopicClosed(err),
+		tg.IsUserNotParticipant(err),
+		tg.IsChannelPrivate(err),
+		tg.IsInputUserDeactivated(err),
+		tg.IsMessageDeleteForbidden(err),
+		tg.IsMessageAuthorRequired(err):
 		status = status.WithErrorReason(event.MessageStatusNoPermission)
 	case tg.IsMessageEmpty(err),
 		tg.IsMessageTooLong(err),
 		tg.IsEntitiesTooLong(err),
 		tg.IsEntityBoundsInvalid(err),
-		tg.IsEntityMentionUserInvalid(err):
+		tg.IsEntityMentionUserInvalid(err),
+		tg.IsMediaEmpty(err),
+		tg.IsMediaInvalid(err),
+		tg.IsMediaCaptionTooLong(err),
+		tg.IsPhotoInvalidDimensions(err),
+		tg.IsMessageEditTimeExpired(err):
 		status = status.WithErrorReason(event.MessageStatusUnsupported)
-	case tg.IsMessageEditTimeExpired(err):
-		return status.WithErrorReason(event.MessageStatusUnsupported)
 	case tg.IsMessageNotModified(err):
 		status = status.WithErrorReason(event.MessageStatusNetworkError)
 	default:
-		// Return a normal status with the default retriable status
+		// Telegram rejected the request, but it may succeed if retried later
+		if tgErr.Code >= 400 && tgErr.Code < 500 {
+			status = status.WithIsCertain(true)
+		}
 		return status
 	}
 	return status.WithIsCertain(true).
@@ -463,7 +547,7 @@ func (tc *TelegramClient) getMaxMessageLength(ctx context.Context, isMedia bool)
 
 func (tc *TelegramClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.MatrixMessage) (resp *bridgev2.MatrixMessageResponse, err error) {
 	if msg.Portal.RoomType == database.RoomTypeSpace {
-		return nil, fmt.Errorf("can't send messages to space portals")
+		return nil, errSpacePortal
 	}
 	viewLimitedTTL, err := telegramMediaTTL(msg.Content.BeeperViewLimited)
 	if err != nil {
@@ -491,24 +575,7 @@ func (tc *TelegramClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2
 
 	message, entities := matrixfmt.Parse(ctx, tc.matrixParser, msg.Content, msg.Portal, tc.getMaxMessageLength(ctx, msg.Content.MsgType.IsMedia()))
 
-	var replyTo tg.InputReplyToClass
-	if msg.ReplyTo != nil {
-		_, messageID, err := ids.ParseMessageID(msg.ReplyTo.ID)
-		if err != nil {
-			log.Warn().Err(err).Str("reply_to_id", string(msg.ReplyTo.ID)).
-				Msg("failed to parse replied-to message ID")
-		} else {
-			replyTo = &tg.InputReplyToMessage{ReplyToMsgID: messageID}
-		}
-	}
-	if topicID > 0 {
-		if replyTo == nil {
-			replyTo = &tg.InputReplyToMessage{ReplyToMsgID: topicID}
-		} else {
-			replyTo.(*tg.InputReplyToMessage).TopMsgID = topicID
-		}
-	}
-
+	replyTo := makeInputReplyTo(ctx, msg.ReplyTo, msg.ThreadRoot, topicID)
 	randomID := parseRandomID(msg.InputTransactionID)
 
 	var updates tg.UpdatesClass
@@ -551,22 +618,35 @@ func (tc *TelegramClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2
 			if err != nil {
 				return nil, err
 			}
+			contentURI = msg.Content.URL
+			if contentURI == "" {
+				contentURI = msg.Content.File.URL
+			}
 			if viewLimitedTTL > 0 {
 				media.(interface{ SetTTLSeconds(int) }).SetTTLSeconds(viewLimitedTTL)
 			}
-			updates, err = tc.client.API().MessagesSendMedia(ctx, &tg.MessagesSendMediaRequest{
+			mediaReq := &tg.MessagesSendMediaRequest{
 				Peer:     peer,
 				Message:  message,
 				Entities: entities,
 				Media:    media,
 				ReplyTo:  replyTo,
 				RandomID: randomID,
-			})
+			}
+			updates, err = tc.client.API().MessagesSendMedia(ctx, mediaReq)
+			if tgerr.Is(err, tg.ErrImageProcessFailed) && !forceDocument && viewLimitedTTL == 0 && msg.Content.MsgType == event.MsgImage {
+				zerolog.Ctx(ctx).Warn().Err(err).Msg("Telegram failed to process image, retrying as file")
+				mediaReq.Media, err = tc.transferMediaToTelegram(ctx, msg.Content, false, false, true)
+				if err != nil {
+					return nil, err
+				}
+				updates, err = tc.client.API().MessagesSendMedia(ctx, mediaReq)
+			}
 		case event.MsgLocation:
 			var uri GeoURI
 			uri, err = ParseGeoURI(msg.Content.GeoURI)
 			if err != nil {
-				return nil, err
+				return nil, wrapUnsupportedError(err).WithMessage("invalid location")
 			}
 			message = ""
 			if location, ok := msg.Event.Content.Raw["org.matrix.msc3488.location"].(map[string]any); ok {
@@ -584,25 +664,75 @@ func (tc *TelegramClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2
 				RandomID: randomID,
 			})
 		default:
-			return nil, fmt.Errorf("unsupported message type %s", msg.Content.MsgType)
+			return nil, fmt.Errorf("%w %s", bridgev2.ErrUnsupportedMessageType, msg.Content.MsgType)
 		}
 	}
 	if err != nil {
 		log.Err(err).Msg("failed to send message to Telegram")
 		return nil, tc.humaniseSendError(err)
 	}
+	resp, _, err = tc.makeSendResponse(ctx, msg.Portal, updates, randomID, msg.Content.Body, contentURI)
+	return
+}
 
+func makeInputReplyTo(ctx context.Context, replyToMsg, threadRoot *database.Message, topicID int) tg.InputReplyToClass {
+	var replyTo *tg.InputReplyToMessage
+	if replyToMsg != nil {
+		_, messageID, err := ids.ParseMessageID(replyToMsg.ID)
+		if err != nil {
+			zerolog.Ctx(ctx).Warn().Err(err).Str("reply_to_id", string(replyToMsg.ID)).
+				Msg("failed to parse replied-to message ID")
+		} else {
+			replyTo = &tg.InputReplyToMessage{ReplyToMsgID: messageID}
+		}
+	}
+	if topicID > 0 {
+		if replyTo == nil {
+			replyTo = &tg.InputReplyToMessage{ReplyToMsgID: topicID}
+		} else {
+			replyTo.TopMsgID = topicID
+		}
+	} else if threadRoot != nil {
+		channelID, messageID, err := ids.ParseMessageID(threadRoot.ID)
+		if err != nil {
+			zerolog.Ctx(ctx).Warn().Err(err).Str("thread_root_id", string(threadRoot.ID)).
+				Msg("Failed to parse thread root message ID")
+		} else if channelID != 0 {
+			zerolog.Ctx(ctx).Warn().Str("thread_root_id", string(threadRoot.ID)).
+				Msg("Ignoring thread root in non-DM chat")
+		} else if replyTo == nil {
+			replyTo = &tg.InputReplyToMessage{ReplyToMsgID: messageID}
+		} else {
+			replyTo.TopMsgID = messageID
+		}
+	}
+	if replyTo == nil {
+		return nil
+	}
+	return replyTo
+}
+
+func (tc *TelegramClient) makeSendResponse(
+	ctx context.Context,
+	portal *bridgev2.Portal,
+	updates tg.UpdatesClass,
+	randomID int64,
+	body string,
+	contentURI id.ContentURIString,
+) (*bridgev2.MatrixMessageResponse, *tg.Message, error) {
+	log := zerolog.Ctx(ctx)
 	hasher := sha256.New()
 
 	var tgMessageID, tgDate int
+	var realSentMessage *tg.Message
 	switch sentMessage := updates.(type) {
 	case *tg.UpdateShortSentMessage:
 		tgMessageID = sentMessage.ID
 		tgDate = sentMessage.Date
-		hasher.Write([]byte(msg.Content.Body))
+		hasher.Write([]byte(body))
+		hasher.Write(webPageHashURL(sentMessage.Media))
 		hasher.Write(mediaHashID(ctx, sentMessage.Media))
 	case *tg.Updates:
-		var realSentMessage *tg.Message
 		for _, u := range sentMessage.Updates {
 			switch update := u.(type) {
 			case *tg.UpdateMessageID:
@@ -614,21 +744,37 @@ func (tc *TelegramClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2
 						Msg("Random ID in response does not match sent random ID")
 				}
 			case *tg.UpdateNewMessage:
+				newMessage, ok := update.Message.(*tg.Message)
+				if !ok {
+					log.Debug().
+						Type("message_type", update.Message).
+						Int("message_id", update.Message.GetID()).
+						Msg("Ignoring non-message in send response")
+					continue
+				}
 				if realSentMessage != nil {
 					log.Warn().
 						Int("prev_id", realSentMessage.ID).
-						Int("new_id", update.Message.GetID()).
+						Int("new_id", newMessage.ID).
 						Msg("Multiple messages in send response")
 				}
-				realSentMessage = update.Message.(*tg.Message)
+				realSentMessage = newMessage
 			case *tg.UpdateNewChannelMessage:
+				newMessage, ok := update.Message.(*tg.Message)
+				if !ok {
+					log.Debug().
+						Type("message_type", update.Message).
+						Int("message_id", update.Message.GetID()).
+						Msg("Ignoring non-message in send response")
+					continue
+				}
 				if realSentMessage != nil {
 					log.Warn().
 						Int("prev_id", realSentMessage.ID).
-						Int("new_id", update.Message.GetID()).
+						Int("new_id", newMessage.ID).
 						Msg("Multiple messages in send response")
 				}
-				realSentMessage = update.Message.(*tg.Message)
+				realSentMessage = newMessage
 			case *tg.UpdateReadChannelInbox, *tg.UpdateReadHistoryInbox, *tg.UpdateReadMonoForumInbox,
 				*tg.UpdateReadHistoryOutbox, *tg.UpdateReadChannelOutbox:
 				// ignore
@@ -639,19 +785,20 @@ func (tc *TelegramClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2
 		if realSentMessage != nil {
 			tgDate = realSentMessage.Date
 			hasher.Write([]byte(realSentMessage.Message))
+			hasher.Write(webPageHashURL(realSentMessage.Media))
 			hasher.Write(mediaHashID(ctx, realSentMessage.Media))
 		} else {
-			hasher.Write([]byte(msg.Content.Body))
+			hasher.Write([]byte(body))
 			tgDate = sentMessage.Date
 		}
 		if tgMessageID == 0 {
-			return nil, fmt.Errorf("couldn't find update message ID update")
+			return nil, nil, fmt.Errorf("couldn't find update message ID update")
 		}
 	default:
-		return nil, fmt.Errorf("unknown update from message response %T", updates)
+		return nil, nil, fmt.Errorf("unknown update from message response %T", updates)
 	}
 
-	messageID := ids.MakeMessageID(msg.Portal.PortalKey, tgMessageID)
+	messageID := ids.MakeMessageID(portal.PortalKey, tgMessageID)
 	timestamp := time.Unix(int64(tgDate), 0)
 	hash := hasher.Sum(nil)
 	log.Info().
@@ -661,7 +808,7 @@ func (tc *TelegramClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2
 		Str("content_hash", base64.StdEncoding.EncodeToString(hash)).
 		Msg("sent message successfully")
 
-	resp = &bridgev2.MatrixMessageResponse{
+	return &bridgev2.MatrixMessageResponse{
 		DB: &database.Message{
 			ID:        messageID,
 			SenderID:  tc.userID,
@@ -672,8 +819,7 @@ func (tc *TelegramClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2
 			},
 		},
 		StreamOrder: int64(tgMessageID),
-	}
-	return
+	}, realSentMessage, nil
 }
 
 const telegramViewOnceTTL = 0x7FFFFFFF
@@ -708,7 +854,7 @@ func (tc *TelegramClient) HandleMatrixViewLimitedMedia(ctx context.Context, msg 
 	}
 	_, err = tc.client.API().MessagesReadMessageContents(ctx, []int{messageID})
 	if err != nil {
-		return fmt.Errorf("failed to mark view-limited media as viewed: %w", err)
+		return wrapUnknownError(ctx, "failed to mark view-limited media as viewed", err)
 	}
 	return nil
 }
@@ -718,13 +864,16 @@ func (tc *TelegramClient) HandleMatrixEdit(ctx context.Context, msg *bridgev2.Ma
 		return fmt.Errorf("%w: edits not allowed", bridgev2.ErrUnsupportedViewLimitedType)
 	}
 	if msg.Portal.RoomType == database.RoomTypeSpace {
-		return fmt.Errorf("can't send messages to space portals")
+		return errSpacePortal
 	}
 	log := zerolog.Ctx(ctx).With().
 		Str("conversion_direction", "to_telegram").
 		Str("handler", "matrix_edit").
 		Logger()
 
+	if err := tc.clientInitialized.Wait(ctx); err != nil {
+		return err
+	}
 	peer, _, err := tc.inputPeerForPortalID(ctx, msg.Portal.ID)
 	if err != nil {
 		return err
@@ -761,10 +910,12 @@ func (tc *TelegramClient) HandleMatrixEdit(ctx context.Context, msg *bridgev2.Ma
 			}
 		}
 	} else if !msg.Content.MsgType.IsText() {
-		return fmt.Errorf("editing message type %s is unsupported", msg.Content.MsgType)
+		return fmt.Errorf("%w %s", bridgev2.ErrUnsupportedMessageType, msg.Content.MsgType)
 	}
 	updates, err := tc.client.API().MessagesEditMessage(ctx, &req)
-	if err != nil {
+	if tg.IsMessageNotModified(err) {
+		return nil
+	} else if err != nil {
 		return tc.humaniseSendError(err)
 	}
 
@@ -773,33 +924,44 @@ func (tc *TelegramClient) HandleMatrixEdit(ctx context.Context, msg *bridgev2.Ma
 	switch sentMessage := updates.(type) {
 	case *tg.UpdateShortSentMessage:
 		hasher.Write([]byte(msg.Content.Body))
+		hasher.Write(webPageHashURL(sentMessage.Media))
 		hasher.Write(mediaHashID(ctx, sentMessage.Media))
 	case *tg.Updates:
 		var realSentMessage *tg.Message
 		for _, u := range sentMessage.Updates {
+			var msgClass tg.MessageClass
 			switch update := u.(type) {
+			case *tg.UpdateEditMessage:
+				msgClass = update.Message
+			case *tg.UpdateEditChannelMessage:
+				msgClass = update.Message
 			case *tg.UpdateNewMessage:
-				if realSentMessage != nil {
-					log.Warn().
-						Int("prev_id", realSentMessage.ID).
-						Int("new_id", update.Message.GetID()).
-						Msg("Multiple messages in edit response")
-				}
-				realSentMessage = update.Message.(*tg.Message)
+				msgClass = update.Message
 			case *tg.UpdateNewChannelMessage:
-				if realSentMessage != nil {
-					log.Warn().
-						Int("prev_id", realSentMessage.ID).
-						Int("new_id", update.Message.GetID()).
-						Msg("Multiple messages in edit response")
-				}
-				realSentMessage = update.Message.(*tg.Message)
+				msgClass = update.Message
 			default:
 				log.Warn().Type("update_type", update).Msg("Unexpected update type in edit message response")
+				continue
 			}
+			newMessage, ok := msgClass.(*tg.Message)
+			if !ok {
+				log.Debug().
+					Type("message_type", msgClass).
+					Int("message_id", msgClass.GetID()).
+					Msg("Ignoring non-message in edit response")
+				continue
+			}
+			if realSentMessage != nil {
+				log.Warn().
+					Int("prev_id", realSentMessage.ID).
+					Int("new_id", newMessage.ID).
+					Msg("Multiple messages in edit response")
+			}
+			realSentMessage = newMessage
 		}
 		if realSentMessage != nil {
 			hasher.Write([]byte(realSentMessage.Message))
+			hasher.Write(webPageHashURL(realSentMessage.Media))
 			hasher.Write(mediaHashID(ctx, realSentMessage.Media))
 		} else {
 			hasher.Write([]byte(msg.Content.Body))
@@ -816,10 +978,14 @@ func (tc *TelegramClient) HandleMatrixEdit(ctx context.Context, msg *bridgev2.Ma
 
 func (tc *TelegramClient) HandleMatrixMessageRemove(ctx context.Context, msg *bridgev2.MatrixMessageRemove) error {
 	if msg.Portal.RoomType == database.RoomTypeSpace {
-		return fmt.Errorf("can't send messages to space portals")
+		return errSpacePortal
 	} else if dbMsg, err := tc.main.Bridge.DB.Message.GetPartByMXID(ctx, msg.TargetMessage.MXID); err != nil {
 		return err
+	} else if strings.HasPrefix(string(dbMsg.PartID), pollVotePartPrefix) {
+		return fmt.Errorf("%w: poll votes can't be deleted", bridgev2.ErrUnsupportedMessageType)
 	} else if _, messageID, err := ids.ParseMessageID(dbMsg.ID); err != nil {
+		return err
+	} else if err := tc.clientInitialized.Wait(ctx); err != nil {
 		return err
 	} else if peer, _, err := tc.inputPeerForPortalID(ctx, msg.Portal.ID); err != nil {
 		return err
@@ -831,19 +997,19 @@ func (tc *TelegramClient) HandleMatrixMessageRemove(ctx context.Context, msg *br
 			},
 			ID: []int{messageID},
 		})
-		return err
+		return tc.humaniseSendError(err)
 	} else {
 		_, err = tc.client.API().MessagesDeleteMessages(ctx, &tg.MessagesDeleteMessagesRequest{
 			Revoke: true,
 			ID:     []int{messageID},
 		})
-		return err
+		return tc.humaniseSendError(err)
 	}
 }
 
 func (tc *TelegramClient) PreHandleMatrixReaction(ctx context.Context, msg *bridgev2.MatrixReaction) (bridgev2.MatrixReactionPreResponse, error) {
 	if msg.Portal.RoomType == database.RoomTypeSpace {
-		return bridgev2.MatrixReactionPreResponse{}, fmt.Errorf("can't send messages to space portals")
+		return bridgev2.MatrixReactionPreResponse{}, errSpacePortal
 	}
 	log := zerolog.Ctx(ctx).With().
 		Str("conversion_direction", "to_telegram").
@@ -851,11 +1017,14 @@ func (tc *TelegramClient) PreHandleMatrixReaction(ctx context.Context, msg *brid
 		Str("key", msg.Content.RelatesTo.Key).
 		Logger()
 	var resp bridgev2.MatrixReactionPreResponse
+	if err := tc.clientInitialized.Wait(ctx); err != nil {
+		return resp, err
+	}
 
 	var maxReactions int
 	maxReactions, err := tc.getReactionLimit(ctx, tc.userID)
 	if err != nil {
-		return resp, err
+		return resp, tc.humaniseSendError(err)
 	}
 
 	keyNoVariation := variationselector.Remove(msg.Content.RelatesTo.Key)
@@ -887,7 +1056,7 @@ func (tc *TelegramClient) PreHandleMatrixReaction(ctx context.Context, msg *brid
 			emojiID = ids.MakeEmojiIDFromDocumentID(documentID)
 		}
 	} else if availableReactions, err := tc.getAvailableReactions(ctx); err != nil {
-		return resp, fmt.Errorf("failed to get available reactions: %w", err)
+		return resp, tc.humaniseSendError(fmt.Errorf("failed to get available reactions: %w", err))
 	} else if _, ok := availableReactions[keyNoVariation]; ok {
 		log.Debug().Msg("Not using custom emoji reaction since the emoji is available")
 	} else if documentID, ok := emojis.GetEmojiDocumentID(keyNoVariation); ok && !tc.metadata.IsBot {
@@ -916,6 +1085,9 @@ func (tc *TelegramClient) appendEmojiID(reactionList []tg.ReactionClass, emojiID
 }
 
 func (tc *TelegramClient) HandleMatrixReaction(ctx context.Context, msg *bridgev2.MatrixReaction) (reaction *database.Reaction, err error) {
+	if err = tc.clientInitialized.Wait(ctx); err != nil {
+		return nil, err
+	}
 	peer, _, err := tc.inputPeerForPortalID(ctx, msg.Portal.ID)
 	if err != nil {
 		return nil, err
@@ -946,15 +1118,21 @@ func (tc *TelegramClient) HandleMatrixReaction(ctx context.Context, msg *bridgev
 	if tg.IsReactionInvalid(err) {
 		return nil, bridgev2.WrapErrorInStatus(err).
 			WithErrorReason(event.MessageStatusUnsupported).
+			WithStatus(event.MessageStatusFail).
 			WithIsCertain(true).
 			WithMessage("Unsupported reaction")
+	} else if err != nil && !tg.IsMessageNotModified(err) {
+		return nil, tc.humaniseSendError(err)
 	}
-	return &database.Reaction{}, err
+	return &database.Reaction{}, nil
 }
 
 func (tc *TelegramClient) HandleMatrixReactionRemove(ctx context.Context, msg *bridgev2.MatrixReactionRemove) error {
 	if msg.Portal.RoomType == database.RoomTypeSpace {
-		return fmt.Errorf("can't send messages to space portals")
+		return errSpacePortal
+	}
+	if err := tc.clientInitialized.Wait(ctx); err != nil {
+		return err
 	}
 	peer, _, err := tc.inputPeerForPortalID(ctx, msg.Portal.ID)
 	if err != nil {
@@ -964,7 +1142,7 @@ func (tc *TelegramClient) HandleMatrixReactionRemove(ctx context.Context, msg *b
 	var newReactions []tg.ReactionClass
 
 	if maxReactions, err := tc.getReactionLimit(ctx, tc.userID); err != nil {
-		return err
+		return tc.humaniseSendError(err)
 	} else if maxReactions > 1 {
 		existing, err := tc.main.Bridge.DB.Reaction.GetAllToMessageBySender(ctx, msg.Portal.Receiver, msg.TargetReaction.MessageID, msg.TargetReaction.SenderID)
 		if err != nil {
@@ -990,7 +1168,10 @@ func (tc *TelegramClient) HandleMatrixReactionRemove(ctx context.Context, msg *b
 		MsgID:       messageID,
 		Reaction:    newReactions,
 	})
-	return err
+	if tg.IsMessageNotModified(err) {
+		return nil
+	}
+	return tc.humaniseSendError(err)
 }
 
 func (tc *TelegramClient) HandleMatrixReadReceipt(ctx context.Context, msg *bridgev2.MatrixReadReceipt) error {
@@ -1008,6 +1189,9 @@ func (tc *TelegramClient) HandleMatrixReadReceipt(ctx context.Context, msg *brid
 	}
 	if msg.Portal.Metadata.(*PortalMetadata).IsForumGeneral {
 		topicID = 1
+	}
+	if err := tc.clientInitialized.Wait(ctx); err != nil {
+		return err
 	}
 	inputPeer, _, parseErr := tc.inputPeerForPortalID(ctx, msg.Portal.ID)
 	if parseErr != nil {
@@ -1039,7 +1223,7 @@ func (tc *TelegramClient) HandleMatrixReadReceipt(ctx context.Context, msg *brid
 		if isBot {
 			return
 		}
-		_, readMentionsErr = tc.client.API().MessagesReadReactions(ctx, &tg.MessagesReadReactionsRequest{
+		_, readReactionsErr = tc.client.API().MessagesReadReactions(ctx, &tg.MessagesReadReactionsRequest{
 			Peer:     inputPeer,
 			TopMsgID: topicID,
 		})
@@ -1065,8 +1249,8 @@ func (tc *TelegramClient) HandleMatrixReadReceipt(ctx context.Context, msg *brid
 			}
 		}
 		var maxID int
-		_, maxID, readMessagesErr = ids.ParseMessageID(message.ID)
-		if readMessagesErr != nil {
+		maxID, readMessagesErr = tc.getLastTelegramMessageID(ctx, message)
+		if readMessagesErr != nil || maxID == 0 {
 			return
 		}
 
@@ -1077,6 +1261,14 @@ func (tc *TelegramClient) HandleMatrixReadReceipt(ctx context.Context, msg *brid
 				MaxID: maxID,
 			})
 		case ids.PeerTypeChannel:
+			if topicID != 0 {
+				_, readMessagesErr = tc.client.API().MessagesReadDiscussion(ctx, &tg.MessagesReadDiscussionRequest{
+					Peer:      inputPeer,
+					MsgID:     topicID,
+					ReadMaxID: maxID,
+				})
+				return
+			}
 			var accessHash int64
 			accessHash, readMessagesErr = tc.ScopedStore.GetAccessHash(ctx, ids.PeerTypeChannel, portalID)
 			if readMessagesErr != nil {
@@ -1120,12 +1312,16 @@ func (tc *TelegramClient) HandleMatrixReadReceipt(ctx context.Context, msg *brid
 		}
 	}()
 
-	if peerType == ids.PeerTypeChannel && !msg.Portal.Metadata.(*PortalMetadata).FullSynced {
-		log.Debug().Msg("Scheduling chat resync on read receipt because channel has never got a full sync")
+	meta := msg.Portal.Metadata.(*PortalMetadata)
+	if (topicID == 0 || msg.Portal.Metadata.(*PortalMetadata).IsForumGeneral) &&
+		time.Since(meta.LastSync.Time) > 72*time.Hour {
+		log.Debug().Msg("Scheduling chat resync on read receipt")
 		go tc.userLogin.QueueRemoteEvent(&simplevent.ChatResync{
 			EventMeta: simplevent.EventMeta{
 				Type:      bridgev2.RemoteEventChatResync,
 				PortalKey: msg.Portal.PortalKey,
+
+				PreHandleWithResultFunc: cancelChatResyncIfAlreadyDone,
 			},
 			GetChatInfoFunc: tc.GetChatInfo,
 		})
@@ -1138,6 +1334,23 @@ func (tc *TelegramClient) HandleMatrixReadReceipt(ctx context.Context, msg *brid
 func (tc *TelegramClient) HandleMatrixTyping(ctx context.Context, msg *bridgev2.MatrixTyping) error {
 	if msg.Portal.RoomType == database.RoomTypeSpace {
 		return nil
+	}
+	peerType, id, _, err := ids.ParsePortalID(msg.Portal.ID)
+	if err != nil {
+		return err
+	}
+	switch peerType {
+	case ids.PeerTypeUser:
+		if id == tc.telegramUserID {
+			return nil
+		}
+	case ids.PeerTypeChannel:
+		if !msg.Portal.Metadata.(*PortalMetadata).IsSuperGroup {
+			return nil
+		}
+	}
+	if err = tc.clientInitialized.Wait(ctx); err != nil {
+		return err
 	}
 	inputPeer, topicID, err := tc.inputPeerForPortalID(ctx, msg.Portal.ID)
 	if err != nil {
@@ -1168,11 +1381,15 @@ func (tc *TelegramClient) HandleMatrixTyping(ctx context.Context, msg *bridgev2.
 }
 
 func (tc *TelegramClient) HandleMatrixDisappearingTimer(ctx context.Context, msg *bridgev2.MatrixDisappearingTimer) (bool, error) {
+	if err := tc.clientInitialized.Wait(ctx); err != nil {
+		return false, err
+	}
 	inputPeer, topicID, err := tc.inputPeerForPortalID(ctx, msg.Portal.ID)
 	if err != nil {
 		return false, err
 	} else if topicID > 0 {
-		return false, fmt.Errorf("topics can't have their own disappearing timer")
+		return false, wrapUnsupportedError(errors.New("topics can't have their own disappearing timer")).
+			WithMessage("topics can't have their own disappearing timer")
 	}
 	_, err = tc.client.API().MessagesSetHistoryTTL(ctx, &tg.MessagesSetHistoryTTLRequest{
 		Peer:   inputPeer,
@@ -1184,19 +1401,22 @@ func (tc *TelegramClient) HandleMatrixDisappearingTimer(ctx context.Context, msg
 			Timer: msg.Content.Timer.Duration,
 		}.Normalize()
 	}
-	return err == nil, err
+	return err == nil, tc.humaniseSendError(err)
 }
 
 func (tc *TelegramClient) HandleMute(ctx context.Context, msg *bridgev2.MatrixMute) error {
+	if err := tc.clientInitialized.Wait(ctx); err != nil {
+		return err
+	}
 	inputPeer, topicID, err := tc.inputPeerForPortalID(ctx, msg.Portal.ID)
 	if err != nil {
 		return err
 	}
 
 	settings := tg.InputPeerNotifySettings{
-		Silent:    msg.Content.IsMuted(),
-		MuteUntil: int(max(0, min(msg.Content.GetMutedUntilTime().Unix(), math.MaxInt32))),
+		Silent: msg.Content.IsMuted(),
 	}
+	settings.SetMuteUntil(int(max(0, min(msg.Content.GetMutedUntilTime().Unix(), math.MaxInt32))))
 	var peer tg.InputNotifyPeerClass
 	if topicID > 0 {
 		peer = &tg.InputNotifyForumTopic{Peer: inputPeer, TopMsgID: topicID}
@@ -1212,6 +1432,9 @@ func (tc *TelegramClient) HandleMute(ctx context.Context, msg *bridgev2.MatrixMu
 }
 
 func (tc *TelegramClient) HandleRoomTag(ctx context.Context, msg *bridgev2.MatrixRoomTag) error {
+	if err := tc.clientInitialized.Wait(ctx); err != nil {
+		return err
+	}
 	inputPeer, topicID, err := tc.inputPeerForPortalID(ctx, msg.Portal.ID)
 	if err != nil {
 		return err
@@ -1226,9 +1449,29 @@ func (tc *TelegramClient) HandleRoomTag(ctx context.Context, msg *bridgev2.Matri
 	return err
 }
 
+func deleteAllHistory(ctx context.Context, deleteHistory func() (*tg.MessagesAffectedHistory, error)) error {
+	for {
+		var resp *tg.MessagesAffectedHistory
+		var err error
+		retry := true
+		for attempts := 0; retry && attempts < 5; attempts++ {
+			resp, err = deleteHistory()
+			retry, err = tgerr.FloodWait(ctx, err)
+		}
+		if err != nil {
+			return err
+		} else if resp.Offset <= 0 {
+			return nil
+		}
+	}
+}
+
 func (tc *TelegramClient) HandleMatrixDeleteChat(ctx context.Context, chat *bridgev2.MatrixDeleteChat) error {
 	peerType, id, topicID, err := ids.ParsePortalID(chat.Portal.ID)
 	if err != nil {
+		return err
+	}
+	if err = tc.clientInitialized.Wait(ctx); err != nil {
 		return err
 	}
 	switch peerType {
@@ -1237,14 +1480,14 @@ func (tc *TelegramClient) HandleMatrixDeleteChat(ctx context.Context, chat *brid
 		if err != nil {
 			return err
 		}
-		_, err = tc.client.API().MessagesDeleteHistory(ctx, &tg.MessagesDeleteHistoryRequest{
-			Peer:      &tg.InputPeerUser{UserID: id, AccessHash: accessHash},
-			JustClear: !chat.Content.DeleteForEveryone,
-			Revoke:    chat.Content.DeleteForEveryone,
-			MaxID:     0,
+		err = deleteAllHistory(ctx, func() (*tg.MessagesAffectedHistory, error) {
+			return tc.client.API().MessagesDeleteHistory(ctx, &tg.MessagesDeleteHistoryRequest{
+				Peer:   &tg.InputPeerUser{UserID: id, AccessHash: accessHash},
+				Revoke: chat.Content.DeleteForEveryone,
+			})
 		})
 		if err != nil {
-			return err
+			return tc.humaniseSendError(err)
 		}
 	case ids.PeerTypeChat:
 		if chat.Content.DeleteForEveryone {
@@ -1252,7 +1495,7 @@ func (tc *TelegramClient) HandleMatrixDeleteChat(ctx context.Context, chat *brid
 			if err == nil && !result {
 				return fmt.Errorf("failed to delete chat %d", id)
 			} else if !tgerr.Is(err, tg.ErrChatAdminRequired) {
-				return err
+				return tc.humaniseSendError(err)
 			}
 			zerolog.Ctx(ctx).Debug().Msg("Not allowed to delete chat for everyone, leaving instead")
 		}
@@ -1263,10 +1506,12 @@ func (tc *TelegramClient) HandleMatrixDeleteChat(ctx context.Context, chat *brid
 		if err != nil {
 			return tc.humaniseSendError(err)
 		}
-		_, err = tc.client.API().MessagesDeleteHistory(ctx, &tg.MessagesDeleteHistoryRequest{
-			Peer: &tg.InputPeerChat{ChatID: id},
+		err = deleteAllHistory(ctx, func() (*tg.MessagesAffectedHistory, error) {
+			return tc.client.API().MessagesDeleteHistory(ctx, &tg.MessagesDeleteHistoryRequest{
+				Peer: &tg.InputPeerChat{ChatID: id},
+			})
 		})
-		return err
+		return tc.humaniseSendError(err)
 	case ids.PeerTypeChannel:
 		accessHash, err := tc.ScopedStore.GetAccessHash(ctx, peerType, id)
 		if err != nil {
@@ -1274,22 +1519,25 @@ func (tc *TelegramClient) HandleMatrixDeleteChat(ctx context.Context, chat *brid
 		}
 		if topicID > 0 {
 			if !chat.Content.DeleteForEveryone {
-				return fmt.Errorf("topics can only be deleted for everyone")
+				return wrapUnsupportedError(errors.New("topics can only be deleted for everyone")).
+					WithMessage("topics can only be deleted for everyone")
 			}
-			_, err = tc.client.API().MessagesDeleteTopicHistory(ctx, &tg.MessagesDeleteTopicHistoryRequest{
-				Peer: &tg.InputPeerChannel{
-					ChannelID:  id,
-					AccessHash: accessHash,
-				},
-				TopMsgID: topicID,
+			err = deleteAllHistory(ctx, func() (*tg.MessagesAffectedHistory, error) {
+				return tc.client.API().MessagesDeleteTopicHistory(ctx, &tg.MessagesDeleteTopicHistoryRequest{
+					Peer: &tg.InputPeerChannel{
+						ChannelID:  id,
+						AccessHash: accessHash,
+					},
+					TopMsgID: topicID,
+				})
 			})
-			return err
+			return tc.humaniseSendError(err)
 		}
 		inputChannel := &tg.InputChannel{ChannelID: id, AccessHash: accessHash}
 		if chat.Content.DeleteForEveryone {
 			_, err = tc.client.API().ChannelsDeleteChannel(ctx, inputChannel)
 			if !tgerr.Is(err, tg.ErrChatAdminRequired) {
-				return err
+				return tc.humaniseSendError(err)
 			}
 			zerolog.Ctx(ctx).Debug().Msg("Not allowed to delete channel for everyone, leaving instead")
 		}
@@ -1306,6 +1554,9 @@ func (tc *TelegramClient) HandleMatrixRoomName(ctx context.Context, msg *bridgev
 	if err != nil {
 		return false, err
 	}
+	if err = tc.clientInitialized.Wait(ctx); err != nil {
+		return false, err
+	}
 
 	switch peerType {
 	case ids.PeerTypeChat:
@@ -1314,7 +1565,7 @@ func (tc *TelegramClient) HandleMatrixRoomName(ctx context.Context, msg *bridgev
 			Title:  msg.Content.Name,
 		})
 		if err != nil {
-			return false, err
+			return false, tc.humaniseSendError(err)
 		}
 		return true, nil
 	case ids.PeerTypeChannel:
@@ -1341,12 +1592,45 @@ func (tc *TelegramClient) HandleMatrixRoomName(ctx context.Context, msg *bridgev
 			})
 		}
 		if err != nil {
-			return false, err
+			return false, tc.humaniseSendError(err)
 		}
 		return true, nil
 	default:
 		return false, fmt.Errorf("unsupported peer type %s for changing room name", peerType)
 	}
+}
+
+func (tc *TelegramClient) HandleMatrixRoomTopic(ctx context.Context, msg *bridgev2.MatrixRoomTopic) (bool, error) {
+	peerType, _, topicID, err := ids.ParsePortalID(msg.Portal.ID)
+	if err != nil {
+		return false, err
+	}
+
+	if peerType == ids.PeerTypeUser {
+		return false, wrapUnsupportedError(errors.New("changing user bio is not supported")).
+			WithMessage("changing the topic of a private chat is not supported")
+	} else if topicID > 0 {
+		return false, wrapUnsupportedError(errors.New("changing group topic description is not supported")).
+			WithMessage("changing the topic of a forum topic is not supported")
+	}
+
+	if err = tc.clientInitialized.Wait(ctx); err != nil {
+		return false, err
+	}
+	peer, _, err := tc.inputPeerForPortalID(ctx, msg.Portal.ID)
+	if err != nil {
+		return false, err
+	}
+	_, err = tc.client.API().MessagesEditChatAbout(ctx, &tg.MessagesEditChatAboutRequest{
+		Peer:  peer,
+		About: msg.Content.Topic,
+	})
+	if err != nil && !tg.IsChatAboutNotModified(err) {
+		return false, tc.humaniseSendError(err)
+	}
+	msg.Portal.Topic = msg.Content.Topic
+	msg.Portal.TopicSet = true
+	return true, nil
 }
 
 func (tc *TelegramClient) HandleMatrixRoomAvatar(ctx context.Context, msg *bridgev2.MatrixRoomAvatar) (bool, error) {
@@ -1356,9 +1640,14 @@ func (tc *TelegramClient) HandleMatrixRoomAvatar(ctx context.Context, msg *bridg
 	}
 
 	if peerType == ids.PeerTypeUser {
-		return false, fmt.Errorf("changing user avatar is not supported")
+		return false, wrapUnsupportedError(errors.New("changing user avatar is not supported")).
+			WithMessage("changing the avatar of a private chat is not supported")
 	} else if topicID > 0 {
-		return false, fmt.Errorf("changing group topic avatar is not supported")
+		return false, wrapUnsupportedError(errors.New("changing group topic avatar is not supported")).
+			WithMessage("changing the avatar of a topic is not supported")
+	}
+	if err = tc.clientInitialized.Wait(ctx); err != nil {
+		return false, err
 	}
 
 	var photo tg.InputChatPhotoClass
@@ -1367,11 +1656,11 @@ func (tc *TelegramClient) HandleMatrixRoomAvatar(ctx context.Context, msg *bridg
 	} else {
 		data, err := tc.main.Bridge.Bot.DownloadMedia(ctx, msg.Content.URL, nil)
 		if err != nil {
-			return false, fmt.Errorf("failed to download avatar: %w", err)
+			return false, fmt.Errorf("%w: %w", bridgev2.ErrMediaDownloadFailed, err)
 		}
 		upload, err := uploader.NewUploader(tc.client.API()).FromBytes(ctx, "avatar.jpg", data)
 		if err != nil {
-			return false, fmt.Errorf("failed to upload avatar: %w", err)
+			return false, tc.humaniseSendError(fmt.Errorf("failed to upload avatar: %w", err))
 		}
 		photo = &tg.InputChatUploadedPhoto{File: upload}
 	}
@@ -1383,7 +1672,7 @@ func (tc *TelegramClient) HandleMatrixRoomAvatar(ctx context.Context, msg *bridg
 			Photo:  photo,
 		})
 		if err != nil {
-			return false, err
+			return false, tc.humaniseSendError(err)
 		}
 		// TODO update portal metadata
 		return true, nil
@@ -1400,7 +1689,7 @@ func (tc *TelegramClient) HandleMatrixRoomAvatar(ctx context.Context, msg *bridg
 			Photo: photo,
 		})
 		if err != nil {
-			return false, err
+			return false, tc.humaniseSendError(err)
 		}
 		// TODO update portal metadata
 		return true, nil
@@ -1412,9 +1701,19 @@ func (tc *TelegramClient) HandleMatrixRoomAvatar(ctx context.Context, msg *bridg
 func wrapUnsupportedError(err error) bridgev2.MessageStatus {
 	return bridgev2.WrapErrorInStatus(err).
 		WithErrorReason(event.MessageStatusUnsupported).
+		WithStatus(event.MessageStatusFail).
 		WithIsCertain(true).
 		WithSendNotice(false)
 }
+
+var errSpacePortal = wrapUnsupportedError(errors.New("can't send messages to space portals")).
+	WithMessage("messages can't be sent to spaces")
+
+var errInvitePrivacyRestricted = bridgev2.WrapErrorInStatus(errors.New("user's privacy settings don't allow inviting them")).
+	WithErrorReason(event.MessageStatusNoPermission).
+	WithStatus(event.MessageStatusFail).
+	WithIsCertain(true).
+	WithMessage("This user's privacy settings don't allow adding them to groups")
 
 func (tc *TelegramClient) HandleMatrixMembership(ctx context.Context, msg *bridgev2.MatrixMembershipChange) (*bridgev2.MatrixMembershipResult, error) {
 	if (msg.Type.IsSelf && msg.OrigSender != nil) || msg.Type == bridgev2.ProfileChange {
@@ -1468,6 +1767,9 @@ func (tc *TelegramClient) HandleMatrixMembership(ctx context.Context, msg *bridg
 	default:
 		return nil, wrapUnsupportedError(fmt.Errorf("unsupported target peer type %s for membership changes", targetPeerType))
 	}
+	if err = tc.clientInitialized.Wait(ctx); err != nil {
+		return nil, err
+	}
 	if chatPeerType == ids.PeerTypeChannel {
 		switch msg.Type {
 		case bridgev2.Kick, bridgev2.RejectKnock, bridgev2.RevokeInvite, bridgev2.BanLeft, bridgev2.BanJoined, bridgev2.BanInvited, bridgev2.BanKnocked:
@@ -1503,11 +1805,16 @@ func (tc *TelegramClient) HandleMatrixMembership(ctx context.Context, msg *bridg
 			} else if tc.metadata.IsBot {
 				return nil, wrapUnsupportedError(fmt.Errorf("can't invite users as a bot"))
 			}
-			_, err = tc.client.API().ChannelsInviteToChannel(ctx, &tg.ChannelsInviteToChannelRequest{
+			var invited *tg.MessagesInvitedUsers
+			invited, err = tc.client.API().ChannelsInviteToChannel(ctx, &tg.ChannelsInviteToChannelRequest{
 				Channel: inputChannel,
 				Users:   []tg.InputUserClass{targetInputUser},
 			})
-			err = tc.humaniseSendError(err)
+			if err != nil {
+				err = tc.humaniseSendError(err)
+			} else if len(invited.MissingInvitees) > 0 {
+				err = errInvitePrivacyRestricted
+			}
 		case bridgev2.Join, bridgev2.Knock:
 			_, err = tc.client.API().ChannelsJoinChannel(ctx, inputChannel)
 			err = tc.humaniseSendError(err)
@@ -1532,12 +1839,17 @@ func (tc *TelegramClient) HandleMatrixMembership(ctx context.Context, msg *bridg
 			} else if tc.metadata.IsBot {
 				return nil, wrapUnsupportedError(fmt.Errorf("can't invite users as a bot"))
 			}
-			_, err = tc.client.API().MessagesAddChatUser(ctx, &tg.MessagesAddChatUserRequest{
+			var invited *tg.MessagesInvitedUsers
+			invited, err = tc.client.API().MessagesAddChatUser(ctx, &tg.MessagesAddChatUserRequest{
 				ChatID:   chatID,
 				UserID:   targetInputUser,
 				FwdLimit: 50,
 			})
-			err = tc.humaniseSendError(err)
+			if err != nil {
+				err = tc.humaniseSendError(err)
+			} else if len(invited.MissingInvitees) > 0 {
+				err = errInvitePrivacyRestricted
+			}
 		case bridgev2.Join, bridgev2.Knock:
 			// TODO could maybe join if there's a saved invite link in the bridge db?
 			fallthrough
@@ -1559,6 +1871,9 @@ func (tc *TelegramClient) HandleMatrixBlockUser(ctx context.Context, msg *bridge
 	if peerType != ids.PeerTypeUser {
 		return bridgev2.ErrNonDMBlockUser
 	}
+	if err = tc.clientInitialized.Wait(ctx); err != nil {
+		return err
+	}
 	peer, err := tc.getInputPeerUser(ctx, userID)
 	if err != nil {
 		return err
@@ -1569,12 +1884,12 @@ func (tc *TelegramClient) HandleMatrixBlockUser(ctx context.Context, msg *bridge
 		_, err = tc.client.API().ContactsUnblock(ctx, &tg.ContactsUnblockRequest{ID: peer})
 	}
 	if err != nil {
-		return err
+		return tc.humaniseSendError(err)
 	}
 	if msg.Content.ReportSpam {
 		_, err = tc.client.API().MessagesReportSpam(ctx, peer)
 		if err != nil {
-			return fmt.Errorf("failed to report spam: %w", err)
+			return tc.humaniseSendError(fmt.Errorf("failed to report spam: %w", err))
 		}
 	}
 	return nil

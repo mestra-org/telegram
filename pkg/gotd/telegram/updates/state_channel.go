@@ -3,6 +3,7 @@ package updates
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"time"
 
 	"github.com/go-faster/errors"
@@ -42,6 +43,7 @@ type channelState struct {
 	tracer     trace.Tracer
 	handler    telegram.UpdateHandler
 	onTooLong  func(channelID int64) error
+	onEntities func(ctx context.Context, users []tg.UserClass, chats []tg.ChatClass) error
 
 	runCtx context.Context
 	stop   context.CancelCauseFunc
@@ -58,6 +60,7 @@ type channelStateConfig struct {
 	Storage          StateStorage
 	Handler          telegram.UpdateHandler
 	OnChannelTooLong func(channelID int64) error
+	OnEntities       func(ctx context.Context, users []tg.UserClass, chats []tg.ChatClass) error
 	Logger           *zap.Logger
 	Tracer           trace.Tracer
 }
@@ -67,7 +70,7 @@ func newChannelState(ctx context.Context, cfg channelStateConfig) *channelState 
 		updates: make(chan channelUpdate, 10),
 		out:     cfg.Out,
 
-		idleTimeout: time.NewTimer(idleTimeout),
+		idleTimeout: time.NewTimer(channelIdleTimeout()),
 
 		channelID:  cfg.ChannelID,
 		accessHash: cfg.AccessHash,
@@ -78,6 +81,7 @@ func newChannelState(ctx context.Context, cfg channelStateConfig) *channelState 
 		log:        cfg.Logger,
 		handler:    cfg.Handler,
 		onTooLong:  cfg.OnChannelTooLong,
+		onEntities: cfg.OnEntities,
 		tracer:     cfg.Tracer,
 	}
 
@@ -93,21 +97,21 @@ func newChannelState(ctx context.Context, cfg channelStateConfig) *channelState 
 	return state
 }
 
-func (s *channelState) Push(ctx context.Context, u channelUpdate) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-s.runCtx.Done():
-		return nil
-	case s.updates <- u:
-		return nil
-	}
-}
-
 var ErrRemoveChannelState = errors.New("remove channel state")
 
-func (s *channelState) Run(ctx context.Context) error {
+func (s *channelState) isRemoved() bool {
+	return errors.Is(context.Cause(s.runCtx), ErrRemoveChannelState)
+}
+
+func (s *channelState) Run(ctx context.Context, resync bool) error {
 	defer s.stop(nil)
+	if resync {
+		if err := s.onTooLong(s.channelID); err != nil {
+			return fmt.Errorf("%w: failed to resync channel without stored pts: %w", ErrRemoveChannelState, err)
+		} else if err = s.storage.SetChannelPts(s.runCtx, s.selfID, s.channelID, s.pts.State()); err != nil {
+			s.log.Error("SetChannelPts error", zap.Error(err))
+		}
+	}
 	// Subscribe to channel updates.
 	if err := s.getDifference(s.runCtx); err != nil {
 		s.log.Error("Failed to subscribe to channel updates", zap.Error(err))
@@ -116,6 +120,9 @@ func (s *channelState) Run(ctx context.Context) error {
 	for {
 		select {
 		case u := <-s.updates:
+			if s.runCtx.Err() != nil {
+				continue
+			}
 			ctx := trace.ContextWithSpanContext(s.runCtx, u.span)
 			if err := s.handleUpdate(ctx, u.update, u.entities); err != nil {
 				s.log.Error("Handle update error", zap.Error(err))
@@ -171,16 +178,8 @@ func (s *channelState) handleTooLong(ctx context.Context, long *tg.UpdateChannel
 	ctx, span := s.tracer.Start(ctx, "channelState.handleTooLong")
 	defer span.End()
 
-	remotePts, ok := long.GetPts()
-	if !ok {
+	if _, ok := long.GetPts(); !ok {
 		s.log.Warn("Got UpdateChannelTooLong without pts field")
-		return s.getDifference(ctx)
-	}
-
-	// Note: we still can fetch latest diffLim updates.
-	// Should we do?
-	if remotePts-s.pts.State() > s.diffLim {
-		return s.onTooLong(s.channelID)
 	}
 
 	return s.getDifference(ctx)
@@ -198,6 +197,10 @@ func (s *channelState) applyPts(ctx context.Context, state int, updates []update
 	for _, update := range updates {
 		converted = append(converted, update.Value.(tg.UpdateClass))
 		ents.Merge(update.Entities)
+	}
+
+	if s.isRemoved() {
+		return nil
 	}
 
 	if err := s.handler.Handle(ctx, &tg.Updates{
@@ -226,38 +229,22 @@ func (s *channelState) getDifference(ctx context.Context) error {
 	if now := time.Now(); now.Before(s.diffTimeout) {
 		dur := s.diffTimeout.Sub(now)
 		s.log.Debug("GetChannelDifference timeout", zap.Duration("duration", dur))
-		if err := func() error {
-			afterC := time.After(dur)
-			for {
-				select {
-				case <-afterC:
-					return nil
-				case _, ok := <-s.updates:
-					if !ok {
-						continue
-					}
-
-					// Ignoring updates to prevent *internalState worker from blocking.
-					// All ignored updates should be restored by future getChannelDifference call.
-					// At least I hope so...
-					s.log.Debug("Ignoring update due to getChannelDifference timeout") // , zap.Any("update", u.update))
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-			}
-		}(); err != nil {
+		if err := s.waitIgnoringUpdates(ctx, dur); err != nil {
 			return err
 		}
 	}
 
-	diff, err := s.client.UpdatesGetChannelDifference(ctx, &tg.UpdatesGetChannelDifferenceRequest{
-		Channel: &tg.InputChannel{
-			ChannelID:  s.channelID,
-			AccessHash: s.accessHash,
-		},
-		Filter: &tg.ChannelMessagesFilterEmpty{},
-		Pts:    s.pts.State(),
-		Limit:  s.diffLim,
+	log := s.log.With(zap.Int("pts", s.pts.State()))
+	diff, err := retryDifference(ctx, log, nil, isFatalChannelDifferenceError, s.waitIgnoringUpdates, func() (tg.UpdatesChannelDifferenceClass, error) {
+		return s.client.UpdatesGetChannelDifference(ctx, &tg.UpdatesGetChannelDifferenceRequest{
+			Channel: &tg.InputChannel{
+				ChannelID:  s.channelID,
+				AccessHash: s.accessHash,
+			},
+			Filter: &tg.ChannelMessagesFilterEmpty{},
+			Pts:    s.pts.State(),
+			Limit:  s.diffLim,
+		})
 	})
 	if err != nil {
 		if tgerr.Is(err, tg.ErrChannelPrivate) || tgerr.Is(err, tg.ErrChannelInvalid) {
@@ -287,13 +274,26 @@ func (s *channelState) getDifference(ctx context.Context) error {
 		}
 
 		if len(diff.NewMessages) > 0 {
+			if err := s.onEntities(ctx, diff.Users, diff.Chats); err != nil {
+				s.log.Error("Handle entities error (getDifference)", zap.Error(err))
+			}
 			if err := s.handler.Handle(ctx, &tg.Updates{
 				Updates: msgsToUpdates(diff.NewMessages, true),
 				Users:   diff.Users,
 				Chats:   diff.Chats,
 			}); err != nil {
-				return err
+				if !s.isRemoved() {
+					return err
+				}
+				s.log.Warn("Handle error after channel state removal (getDifference)", zap.Error(err))
 			}
+		}
+
+		if s.isRemoved() {
+			if err := s.storage.SetChannelPts(context.WithoutCancel(ctx), s.selfID, s.channelID, diff.Pts); err != nil {
+				s.log.Warn("SetChannelPts error (getDifference after remove)", zap.Error(err))
+			}
+			return nil
 		}
 
 		if err := s.storage.SetChannelPts(ctx, s.selfID, s.channelID, diff.Pts); err != nil {
@@ -328,6 +328,10 @@ func (s *channelState) getDifference(ctx context.Context) error {
 			s.diffTimeout = time.Now().Add(time.Second * time.Duration(seconds))
 		}
 
+		if err := s.onTooLong(s.channelID); err != nil {
+			return err
+		}
+
 		remotePts, err := getDialogPts(diff.Dialog)
 		if err != nil {
 			s.log.Warn("UpdatesChannelDifferenceTooLong invalid Dialog", zap.Error(err))
@@ -339,15 +343,38 @@ func (s *channelState) getDifference(ctx context.Context) error {
 			s.pts.SetState(remotePts, "updates.channelDifferenceTooLong dialog new pts")
 		}
 
-		return s.onTooLong(s.channelID)
+		return nil
 
 	default:
 		return errors.Errorf("unexpected channel diff type: %T", diff)
 	}
 }
 
+func (s *channelState) waitIgnoringUpdates(ctx context.Context, dur time.Duration) error {
+	afterC := time.After(dur)
+	for {
+		select {
+		case <-afterC:
+			return nil
+		case _, ok := <-s.updates:
+			if !ok {
+				continue
+			}
+
+			// Ignoring updates to prevent *internalState worker from blocking.
+			// All ignored updates should be restored by future getChannelDifference call.
+			// At least I hope so...
+			s.log.Debug("Ignoring update due to getChannelDifference timeout") // , zap.Any("update", u.update))
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
 func (s *channelState) getDifferenceLogger(ctx context.Context) {
-	if err := s.getDifference(ctx); err != nil {
+	if err := s.getDifference(ctx); errors.Is(err, context.Canceled) {
+		s.log.Warn("get channel difference error", zap.Error(err))
+	} else if err != nil {
 		s.log.Error("get channel difference error", zap.Error(err))
 	}
 }
@@ -357,5 +384,9 @@ func (s *channelState) resetIdleTimer() {
 		<-s.idleTimeout.C
 	}
 
-	_ = s.idleTimeout.Reset(idleTimeout)
+	_ = s.idleTimeout.Reset(channelIdleTimeout())
+}
+
+func channelIdleTimeout() time.Duration {
+	return idleTimeout/2 + rand.N(idleTimeout)
 }

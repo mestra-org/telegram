@@ -20,10 +20,12 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/exmaps"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -153,12 +155,23 @@ func (tc *TelegramClient) FetchMessages(ctx context.Context, fetchParams bridgev
 			aggressiveDedup = true
 		}
 	}
+	if !fetchParams.Forward && fetchParams.Cursor != "" {
+		cursorID, err := strconv.Atoi(string(fetchParams.Cursor))
+		if err != nil {
+			log.Warn().Err(err).Str("cursor", string(fetchParams.Cursor)).Msg("Failed to parse pagination cursor")
+		} else if offsetID == 0 || cursorID < offsetID {
+			offsetID = cursorID
+		}
+	}
 	origOffsetID := offsetID
 	if fetchParams.Portal.Metadata.(*PortalMetadata).IsForumGeneral {
 		topicID = 1
 	}
 	if topicID == ids.TopicIDSpaceRoom {
 		return nil, nil
+	}
+	if topicID > 0 {
+		aggressiveDedup = true
 	}
 	limit := fetchParams.Count
 	const chunkLimit = 100
@@ -180,6 +193,7 @@ func (tc *TelegramClient) FetchMessages(ctx context.Context, fetchParams bridgev
 		}
 	}
 	var messages []tg.MessageClass
+	dedupMessageIDs := make(exmaps.Set[int])
 	requestCount := 0
 	for limit > 0 {
 		requestCount++
@@ -189,6 +203,12 @@ func (tc *TelegramClient) FetchMessages(ctx context.Context, fetchParams bridgev
 		}
 		log.Info().Any("req", req).Msg("Fetching messages")
 		resp, err := APICallWithUpdates(ctx, tc, func() (tg.ModifiedMessagesMessages, error) {
+			if takeoutID == 0 {
+				if err := tc.fetchMessagesSema.Acquire(ctx, 1); err != nil {
+					return nil, err
+				}
+				defer tc.fetchMessagesSema.Release(1)
+			}
 			var box tg.MessagesMessagesBox
 			retry := true
 			attempts := 0
@@ -218,17 +238,49 @@ func (tc *TelegramClient) FetchMessages(ctx context.Context, fetchParams bridgev
 			}
 			return nil, err
 		}
-		newMessages := resp.GetMessages()
-		if messages == nil {
-			messages = newMessages
-		} else {
-			messages = append(messages, resp.GetMessages()...)
-		}
-		if len(newMessages) < chunkLimit || !fetchParams.Forward {
+		if !fetchParams.Forward {
+			messages = resp.GetMessages()
 			break
 		}
-		limit -= len(newMessages)
-		offsetID = newMessages[len(newMessages)-1].GetID()
+		newMessages := resp.GetMessages()
+		var duplicateIDs []int
+		lowestID := 0
+		lowestIdx := -1
+		// TODO remove all this after figuring out why topic message fetches return duplicates sometimes
+		for i, msg := range newMessages {
+			msgID := msg.GetID()
+			if !dedupMessageIDs.Add(msgID) {
+				duplicateIDs = append(duplicateIDs, msgID)
+				continue
+			}
+			messages = append(messages, msg)
+			if lowestIdx == -1 || msgID < lowestID {
+				lowestID = msgID
+				lowestIdx = i
+			}
+		}
+		if lowestIdx != len(newMessages)-1 {
+			log.Warn().
+				Int("offset_id", offsetID).
+				Int("chunk_size", len(newMessages)).
+				Int("lowest_id", lowestID).
+				Int("lowest_idx", lowestIdx).
+				Msg("Lowest message ID in backfill chunk is not the last message")
+		}
+		if len(duplicateIDs) > 0 {
+			log.Warn().
+				Int("offset_id", offsetID).
+				Int("chunk_size", len(newMessages)).
+				Ints("duplicate_message_ids", duplicateIDs).
+				Msg("Dropped messages already fetched in an earlier backfill chunk")
+		}
+		if len(newMessages) < chunkLimit {
+			break
+		} else if lowestIdx == -1 {
+			return nil, fmt.Errorf("forward backfill chunk at offset %d only contained already fetched messages", offsetID)
+		}
+		limit -= len(newMessages) - len(duplicateIDs)
+		offsetID = lowestID
 		if takeoutID == 0 {
 			waitTime := time.Duration(min(requestCount*2, 15)) * time.Second
 			log.Debug().
@@ -271,18 +323,27 @@ func (tc *TelegramClient) FetchMessages(ctx context.Context, fetchParams bridgev
 			continue
 		}
 
-		message, ok := msg.(*tg.Message)
+		baseMsg, ok := msg.(baseTGMessage)
 		if !ok {
 			log.Debug().Str("type", msg.TypeName()).Msg("skipping backfilling unsupported message type")
 			continue
 		}
 
-		sender := tc.getEventSender(message, !portal.Metadata.(*PortalMetadata).IsSuperGroup)
+		sender := tc.getEventSender(baseMsg, !portal.Metadata.(*PortalMetadata).IsSuperGroup)
 		intent, ok := portal.GetIntentFor(ctx, sender, tc.userLogin, bridgev2.RemoteEventBackfill)
 		if !ok {
 			continue
 		}
-		converted, err := tc.convertToMatrix(ctx, portal, intent, message)
+		var converted *bridgev2.ConvertedMessage
+		switch message := msg.(type) {
+		case *tg.Message:
+			converted, err = tc.convertToMatrix(ctx, portal, intent, message)
+		case *tg.MessageService:
+			converted, err = tc.convertServiceToMatrix(ctx, portal, intent, message)
+		default:
+			log.Debug().Str("type", msg.TypeName()).Msg("skipping backfilling unsupported message type")
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -290,15 +351,15 @@ func (tc *TelegramClient) FetchMessages(ctx context.Context, fetchParams bridgev
 		backfillMessage := bridgev2.BackfillMessage{
 			ConvertedMessage: converted,
 			Sender:           sender,
-			ID:               ids.GetMessageIDFromMessage(message),
-			Timestamp:        time.Unix(int64(message.Date), 0),
-			StreamOrder:      int64(message.GetID()),
+			ID:               ids.GetMessageIDFromMessage(baseMsg),
+			Timestamp:        time.Unix(int64(baseMsg.GetDate()), 0),
+			StreamOrder:      int64(baseMsg.GetID()),
 		}
 
-		if reactions, ok := message.GetReactions(); ok {
-			reactionsList, _, customEmojis, err := tc.computeReactionsList(ctx, message.PeerID, message.ID, reactions)
+		if reactions, ok := baseMsg.GetReactions(); ok {
+			reactionsList, _, customEmojis, err := tc.computeReactionsList(ctx, baseMsg.GetPeerID(), baseMsg.GetID(), reactions)
 			if err != nil {
-				return nil, err
+				log.Err(err).Msg("Failed to get reactions for backfill message")
 			}
 
 			for _, reaction := range reactionsList {
@@ -331,12 +392,24 @@ func (tc *TelegramClient) FetchMessages(ctx context.Context, fetchParams bridgev
 	return &bridgev2.FetchMessagesResponse{
 		Messages: backfillMessages,
 		Cursor:   cursor,
-		HasMore:  len(backfillMessages) > 0,
+		HasMore:  len(messages) > 0,
 		Forward:  fetchParams.Forward,
 		MarkRead: markRead,
 
 		AggressiveDeduplication: aggressiveDedup,
 	}, nil
+}
+
+func (tc *TelegramClient) getLastTelegramMessageID(ctx context.Context, msg *database.Message) (int, error) {
+	if _, messageID, err := ids.ParseMessageID(msg.ID); err == nil {
+		return messageID, nil
+	}
+	lastID, err := tc.main.Store.GetLastTelegramMessageID(ctx, tc.main.Bridge.ID, msg.Room, msg.Timestamp)
+	if err != nil || lastID == "" {
+		return 0, err
+	}
+	_, messageID, err := ids.ParseMessageID(lastID)
+	return messageID, err
 }
 
 func (tc *TelegramClient) GetBackfillMaxBatchCount(ctx context.Context, portal *bridgev2.Portal, task *database.BackfillTask) int {
