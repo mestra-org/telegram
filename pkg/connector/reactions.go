@@ -30,6 +30,7 @@ import (
 	"go.mau.fi/mautrix-telegram/pkg/connector/emojis"
 	"go.mau.fi/mautrix-telegram/pkg/connector/ids"
 	"go.mau.fi/mautrix-telegram/pkg/gotd/tg"
+	"go.mau.fi/mautrix-telegram/pkg/gotd/tgerr"
 )
 
 func (tc *TelegramClient) computeReactionsList(ctx context.Context, peer tg.PeerClass, msgID int, msgReactions tg.MessageReactions) (reactions []tg.MessagePeerReaction, isFull bool, customEmojis map[networkid.EmojiID]emojis.EmojiInfo, err error) {
@@ -69,10 +70,14 @@ func (tc *TelegramClient) computeReactionsList(ctx context.Context, peer tg.Peer
 					Peer: peer, ID: msgID, Limit: 100,
 				})
 			})
-			if err != nil {
+			if wait, ok := tgerr.AsFloodWait(err); ok {
+				// Waiting here would stall update handling, so fall back to the recent reactions (a partial list).
+				log.Warn().Err(err).Stringer("wait", wait).Msg("Flood wait fetching reactions list, using recent reactions")
+			} else if err != nil {
 				return nil, false, nil, fmt.Errorf("failed to get reactions list: %w", err)
+			} else {
+				reactionsList = reactions.Reactions
 			}
-			reactionsList = reactions.Reactions
 		}
 	}
 
@@ -80,13 +85,14 @@ func (tc *TelegramClient) computeReactionsList(ctx context.Context, peer tg.Peer
 	for _, reaction := range reactionsList {
 		if e, ok := reaction.Reaction.(*tg.ReactionCustomEmoji); ok {
 			customEmojiIDs = append(customEmojiIDs, e.DocumentID)
-		} else if reaction.Reaction.TypeID() != tg.ReactionEmojiTypeID {
-			return nil, false, nil, fmt.Errorf("unsupported reaction type %T", reaction.Reaction)
 		}
 	}
 
 	customEmojis, err = tc.transferEmojisToMatrix(ctx, customEmojiIDs)
-	return reactionsList, len(reactionsList) == totalCount, customEmojis, err
+	if err != nil {
+		return nil, false, nil, err
+	}
+	return reactionsList, len(reactionsList) == totalCount, customEmojis, nil
 }
 
 func computeEmojiAndID(reaction tg.ReactionClass, customEmojis map[networkid.EmojiID]emojis.EmojiInfo) (emojiID networkid.EmojiID, emoji string, err error) {
@@ -207,7 +213,7 @@ func splitDMReactionCounts(res []tg.ReactionCount, theirUserID, myUserID int64) 
 func (tc *TelegramClient) getReactionLimit(ctx context.Context, sender networkid.UserID) (limit int, err error) {
 	config, err := tc.getAppConfigCached(ctx)
 	if err != nil {
-		return 0, err
+		zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to get app config, using default reaction limit")
 	}
 
 	ghost, err := tc.main.Bridge.GetGhostByID(ctx, sender)
@@ -237,7 +243,7 @@ func (tc *TelegramClient) maybePollForReactions(ctx context.Context, portal *bri
 
 	tc.prevReactionPollLock.Lock()
 	prev, ok := tc.prevReactionPoll[portal.PortalKey]
-	if ok && time.Since(prev) > 20*time.Second {
+	if !ok || time.Since(prev) > 20*time.Second {
 		ok = false
 		tc.prevReactionPoll[portal.PortalKey] = time.Now()
 	}
@@ -304,7 +310,7 @@ func (tc *TelegramClient) pollForReactions(ctx context.Context, portalKey networ
 		if err != nil {
 			return fmt.Errorf("failed to get message from database: %w", err)
 		} else if dbMsg == nil {
-			return fmt.Errorf("message not found in database: %w", err)
+			continue
 		}
 
 		data, err := tc.prepareReactionSync(ctx, reaction.Peer, reaction.MsgID, reaction.Reactions)

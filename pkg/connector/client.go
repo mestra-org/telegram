@@ -36,22 +36,24 @@ import (
 	"go.mau.fi/zerozap"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
+	"golang.org/x/sync/semaphore"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/bridgev2/simplevent"
 	"maunium.net/go/mautrix/bridgev2/status"
 
-	"go.mau.fi/mautrix-telegram/pkg/connector/humanise"
 	"go.mau.fi/mautrix-telegram/pkg/connector/ids"
 	"go.mau.fi/mautrix-telegram/pkg/connector/matrixfmt"
 	"go.mau.fi/mautrix-telegram/pkg/connector/store"
 	"go.mau.fi/mautrix-telegram/pkg/connector/telegramfmt"
 	"go.mau.fi/mautrix-telegram/pkg/gotd/pool"
+	"go.mau.fi/mautrix-telegram/pkg/gotd/rpc"
 	"go.mau.fi/mautrix-telegram/pkg/gotd/telegram"
 	"go.mau.fi/mautrix-telegram/pkg/gotd/telegram/auth"
 	"go.mau.fi/mautrix-telegram/pkg/gotd/telegram/updates"
 	"go.mau.fi/mautrix-telegram/pkg/gotd/tg"
+	"go.mau.fi/mautrix-telegram/pkg/gotd/tgerr"
 )
 
 var (
@@ -59,6 +61,17 @@ var (
 	ErrFailToQueueEvent    = errors.New("failed to queue event")
 	ErrChatInfoUnavailable = errors.New("failed to get chat info")
 )
+
+func init() {
+	status.BridgeStateHumanErrors.Update(status.BridgeStateErrorMap{
+		"tg-client-dead":        "Disconnected from Telegram, reconnecting",
+		"tg-connectivity-error": "Lost connection to Telegram, reconnecting",
+		"tg-unknown-error":      "The Telegram connection failed unexpectedly",
+		"tg-logged-out":         "You were logged out of Telegram. Relogin to continue using the bridge.",
+		"tg-not-logged-in":      "You're not logged into Telegram. Relogin to continue using the bridge.",
+		"tg-user-deactivated":   "Your Telegram account was deleted or banned.",
+	})
+}
 
 func resultToError(res bridgev2.EventHandlingResult) error {
 	if !res.Success {
@@ -79,6 +92,7 @@ type TelegramClient struct {
 	userLogin         *bridgev2.UserLogin
 	metadata          *UserLoginMetadata
 	client            *telegram.Client
+	resolver          *proxyResolver
 	updatesManager    *updates.Manager
 	dispatcher        tg.UpdateDispatcher
 	clientCtx         context.Context
@@ -97,8 +111,10 @@ type TelegramClient struct {
 	availableReactionsFetched time.Time
 	availableReactionsList    []string
 	isPremiumCache            atomic.Bool
+	reactionCapsStale         atomic.Bool
 
 	recentMessageRooms *exsync.RingBuffer[networkid.MessageID, networkid.PortalKey]
+	pendingWebPages    *exsync.RingBuffer[networkid.MessageID, *tg.Message]
 	chatMigrateSender  *exsync.Map[int64, bridgev2.EventSender]
 
 	telegramFmtParams *telegramfmt.FormatParams
@@ -109,7 +125,22 @@ type TelegramClient struct {
 	contactsLock       sync.Mutex
 	lastContactReq     time.Time
 
+	resolvePhoneLock sync.Mutex
+	lastResolvePhone time.Time
+
 	dcTransferLock sync.Mutex
+	checkingAuth   atomic.Bool
+
+	fetchMessagesSema *semaphore.Weighted
+
+	topicMembersLock sync.Mutex
+	topicMembers     map[int64]cachedChannelMembers
+
+	notifyDefaultsLock    sync.Mutex
+	notifyDefaults        map[uint32]*tg.PeerNotifySettings
+	notifyDefaultsRetryAt time.Time
+
+	forbiddenSenderChecks *exsync.Map[string, time.Time]
 
 	takeoutLock        sync.Mutex
 	takeoutAccepted    *exsync.Event
@@ -126,7 +157,11 @@ type TelegramClient struct {
 	stickerPackCacheLock sync.Mutex
 }
 
-var _ bridgev2.NetworkAPI = (*TelegramClient)(nil)
+var (
+	_ bridgev2.NetworkAPI                        = (*TelegramClient)(nil)
+	_ bridgev2.MatrixSendErrorHandlingNetworkAPI = (*TelegramClient)(nil)
+	_ bridgev2.NetworkAPIWithUserID              = (*TelegramClient)(nil)
+)
 
 var messageLinkRegex = regexp.MustCompile(`^https?://t(?:elegram)?\.(?:me|dog)/([A-Za-z][A-Za-z0-9_]{3,31}[A-Za-z0-9]|[Cc]/[0-9]{1,20})/([0-9]{1,20})(?:/([0-9]{1,20}))?$`)
 
@@ -176,14 +211,18 @@ func NewTelegramClient(ctx context.Context, tc *TelegramConnector, login *bridge
 		userLogin:      login,
 		metadata:       login.Metadata.(*UserLoginMetadata),
 
-		takeoutAccepted: exsync.NewEvent(),
+		takeoutAccepted:   exsync.NewEvent(),
+		fetchMessagesSema: semaphore.NewWeighted(1),
 
 		prevReactionPoll:   map[networkid.PortalKey]time.Time{},
 		stickerPacksByName: map[string]*stickerPackCache{},
 		stickerPacksByID:   map[int64]*stickerPackCache{},
 
-		recentMessageRooms: exsync.NewRingBuffer[networkid.MessageID, networkid.PortalKey](32),
-		chatMigrateSender:  exsync.NewMap[int64, bridgev2.EventSender](),
+		recentMessageRooms:    exsync.NewRingBuffer[networkid.MessageID, networkid.PortalKey](32),
+		pendingWebPages:       exsync.NewRingBuffer[networkid.MessageID, *tg.Message](32),
+		notifyDefaults:        map[uint32]*tg.PeerNotifySettings{},
+		chatMigrateSender:     exsync.NewMap[int64, bridgev2.EventSender](),
+		forbiddenSenderChecks: exsync.NewMap[string, time.Time](),
 
 		clientInitialized: exsync.NewEvent(),
 		clientDone:        exsync.NewEvent(),
@@ -198,29 +237,16 @@ func NewTelegramClient(ctx context.Context, tc *TelegramConnector, login *bridge
 
 	client.updatesManager = updates.New(updates.Config{
 		OnNotChannelMember: client.onNotChannelMember,
-		OnChannelTooLong: func(channelID int64) error {
-			// TODO resync topics?
-			res := tc.Bridge.QueueRemoteEvent(login, &simplevent.ChatResync{
-				EventMeta: simplevent.EventMeta{
-					Type: bridgev2.RemoteEventChatResync,
-					LogContext: func(c zerolog.Context) zerolog.Context {
-						return c.Str("update", "channel_too_long").Int64("channel_id", channelID)
-					},
-					PortalKey: client.makePortalKeyFromID(ids.PeerTypeChannel, channelID, 0),
-				},
-				CheckNeedsBackfillFunc: func(ctx context.Context, latestMessage *database.Message) (bool, error) {
-					return true, nil
-				},
-			})
-
-			return resultToError(res)
-		},
-		Handler:      client.dispatcher,
-		Logger:       zaplog.Named("gaps"),
-		Storage:      client.ScopedStore,
-		AccessHasher: client.ScopedStore,
+		OnDiffTooLong:      client.onDifferenceTooLong,
+		OnDifferenceStuck:  client.onDifferenceStuck,
+		OnEntities:         client.onEntitiesWrapper,
+		OnChannelTooLong:   client.onChannelTooLong,
+		Handler:            client.dispatcher,
+		Logger:             zaplog.Named("gaps"),
+		Storage:            client.ScopedStore,
+		AccessHasher:       client.ScopedStore,
 	})
-	resolver, err := GetProxyResolver(tc.Config.ProxyConfig)
+	client.resolver, err = tc.newProxyResolver("connect")
 	if err != nil {
 		return nil, err
 	}
@@ -228,7 +254,7 @@ func NewTelegramClient(ctx context.Context, tc *TelegramConnector, login *bridge
 		CustomSessionStorage: &login.Metadata.(*UserLoginMetadata).Session,
 		Logger:               zaplog,
 		UpdateHandler:        client.updatesManager,
-		Resolver:             resolver,
+		Resolver:             client.resolver,
 		OnDead:               client.onDead,
 		OnSession:            client.onSession,
 		OnConnected:          client.onConnected,
@@ -361,6 +387,64 @@ func NewTelegramClient(ctx context.Context, tc *TelegramConnector, login *bridge
 	return &client, err
 }
 
+func (tc *TelegramClient) onChannelTooLong(channelID int64) error {
+	log := tc.userLogin.Log.With().Str("action", "resync channel after too long").Int64("channel_id", channelID).Logger()
+	ctx := log.WithContext(tc.clientCtx)
+	topics, err := tc.main.Store.Topic.GetAll(ctx, channelID)
+	if err != nil {
+		return fmt.Errorf("failed to get topics of channel: %w", err)
+	}
+	var oldestLastMessageID int
+	for _, topicID := range append(topics, 0) {
+		msg, err := tc.main.Bridge.DB.Message.GetLastPartAtOrBeforeTime(ctx, tc.makePortalKeyFromID(ids.PeerTypeChannel, channelID, topicID), time.Now())
+		if err != nil {
+			return fmt.Errorf("failed to get last message of topic %d: %w", topicID, err)
+		} else if msg == nil {
+			continue
+		} else if _, msgID, err := ids.ParseMessageID(msg.ID); err == nil && (oldestLastMessageID == 0 || msgID < oldestLastMessageID) {
+			oldestLastMessageID = msgID
+		}
+	}
+	generalKey := tc.makePortalKeyFromID(ids.PeerTypeChannel, channelID, 0)
+	generalResync := &simplevent.ChatResync{
+		EventMeta: simplevent.EventMeta{
+			Type: bridgev2.RemoteEventChatResync,
+			LogContext: func(c zerolog.Context) zerolog.Context {
+				return c.Str("update", "channel_too_long").Int64("channel_id", channelID)
+			},
+			PortalKey: generalKey,
+		},
+		CheckNeedsBackfillFunc: func(ctx context.Context, latestMessage *database.Message) (bool, error) {
+			return true, nil
+		},
+	}
+	if len(topics) > 0 {
+		generalResync.GetChatInfoFunc = tc.GetChatInfo
+	} else if portal, err := tc.main.Bridge.GetExistingPortalByKey(ctx, generalKey); err != nil {
+		return fmt.Errorf("failed to get #General portal: %w", err)
+	} else if portal != nil && portal.Metadata.(*PortalMetadata).IsForumGeneral {
+		generalResync.GetChatInfoFunc = tc.GetChatInfo
+	}
+	if err = resultToError(tc.main.Bridge.QueueRemoteEvent(tc.userLogin, generalResync)); err != nil {
+		return err
+	}
+	if err := tc.syncChannelReadState(ctx, channelID); err != nil {
+		log.Err(err).Msg("Failed to sync channel read state after too long")
+	}
+	if len(topics) == 0 || tc.metadata.IsBot {
+		return nil
+	}
+	peer, _, err := tc.inputPeerForPortalID(ctx, generalKey.ID)
+	if err != nil {
+		log.Err(err).Msg("Failed to get input peer to sync forum topics")
+	} else if err = tc.syncForumTopics(ctx, peer.(*tg.InputPeerChannel), oldestLastMessageID, tgerr.FloodWaitWithMaxDuration(5*time.Second)); tgerr.Is(err, "CHANNEL_FORUM_MISSING") {
+		log.Debug().Msg("Channel is no longer a forum, not syncing topics")
+	} else if err != nil {
+		log.Err(err).Msg("Failed to sync forum topics")
+	}
+	return nil
+}
+
 func (tc *TelegramClient) onDead() {
 	prevState := tc.userLogin.BridgeState.GetPrev().StateEvent
 	if slices.Contains([]status.BridgeStateEvent{
@@ -376,22 +460,34 @@ func (tc *TelegramClient) onDead() {
 	}
 	tc.userLogin.BridgeState.Send(status.BridgeState{
 		StateEvent: status.StateTransientDisconnect,
-		Message:    "Telegram client disconnected",
+		Error:      "tg-client-dead",
 	})
 }
 
 func (tc *TelegramClient) sendBadCredentialsOrUnknownError(err error) {
-	if auth.IsUnauthorized(err) || errors.Is(err, ErrNoAuthKey) {
+	if errors.Is(err, ErrNoAuthKey) {
 		tc.userLogin.BridgeState.Send(status.BridgeState{
 			StateEvent: status.StateBadCredentials,
-			Error:      "tg-no-auth",
-			Message:    humanise.Error(err),
+			Error:      "tg-not-logged-in",
+			UserAction: status.UserActionRelogin,
+		})
+	} else if auth.IsUnauthorized(err) {
+		errorCode := status.BridgeStateErrorCode("tg-logged-out")
+		if tgerr.Is(err, "USER_DEACTIVATED", "USER_DEACTIVATED_BAN") {
+			errorCode = "tg-user-deactivated"
+		}
+		tc.userLogin.BridgeState.Send(status.BridgeState{
+			StateEvent: status.StateBadCredentials,
+			Error:      errorCode,
+			UserAction: status.UserActionRelogin,
+			Info: map[string]any{
+				"go_error": err.Error(),
+			},
 		})
 	} else {
 		tc.userLogin.BridgeState.Send(status.BridgeState{
 			StateEvent: status.StateUnknownError,
 			Error:      "tg-unknown-error",
-			Message:    humanise.Error(err),
 			Info: map[string]any{
 				"go_error": err.Error(),
 			},
@@ -401,22 +497,43 @@ func (tc *TelegramClient) sendBadCredentialsOrUnknownError(err error) {
 
 func (tc *TelegramClient) onPing() {
 	prev := tc.userLogin.BridgeState.GetPrev()
-	if prev.StateEvent == status.StateConnected || prev.Error == updateHandlerStuck {
+	if prev.StateEvent == status.StateConnected || prev.Error == updateHandlerStuck || prev.Error == getDifferenceStuck {
 		return
 	}
-	ctx := tc.userLogin.Log.WithContext(tc.main.Bridge.BackgroundCtx)
+	if !tc.checkingAuth.CompareAndSwap(false, true) {
+		return
+	}
 	tc.userLogin.Log.Debug().Msg("Got ping while not connected, checking auth")
+	go tc.checkAuthAfterPing(tc.clientCtx)
+}
+
+func (tc *TelegramClient) checkAuthAfterPing(clientCtx context.Context) {
+	defer tc.checkingAuth.Store(false)
+	ctx, cancel := context.WithTimeout(tc.userLogin.Log.WithContext(tc.main.Bridge.BackgroundCtx), 1*time.Minute)
+	defer cancel()
 
 	me, err := tc.client.Self(ctx)
-	if auth.IsUnauthorized(err) {
+	if clientCtx != nil && clientCtx.Err() != nil {
+		return
+	} else if auth.IsUnauthorized(err) {
 		tc.onAuthError(err)
-	} else if errors.Is(err, syscall.EPIPE) || errors.Is(err, pool.ErrConnDead) {
+	} else if errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, pool.ErrConnDead) ||
+		errors.Is(err, rpc.ErrEngineClosed) ||
+		errors.Is(err, &rpc.RetryLimitReachedErr{}) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) {
 		// Connectivity error — connection died during the Self() call.
 		// Keep as transient; gotd's backoff will reconnect.
+		if tc.userLogin.BridgeState.GetPrev().StateEvent == status.StateConnected {
+			return
+		}
 		tc.userLogin.BridgeState.Send(status.BridgeState{
 			StateEvent: status.StateTransientDisconnect,
-			Error:      "connectivity-error",
-			Message:    humanise.Error(err),
+			Error:      "tg-connectivity-error",
+			Info: map[string]any{
+				"go_error": err.Error(),
+			},
 		})
 	} else if err != nil {
 		tc.sendBadCredentialsOrUnknownError(err)
@@ -430,15 +547,12 @@ func (tc *TelegramConnector) userToRemoteProfile(
 	ghost *bridgev2.Ghost,
 	prevState *status.RemoteProfile,
 ) (profile status.RemoteProfile, name string) {
-	profile.Name = tc.Config.FormatDisplayname(self.FirstName, self.LastName, self.Username, self.Deleted, self.ID)
+	profile.Username = primaryUsername(self.Username, self.Usernames)
+	profile.Name = tc.Config.FormatDisplayname(self.FirstName, self.LastName, profile.Username, self.Deleted, self.ID)
 	if self.Phone != "" {
 		profile.Phone = "+" + strings.TrimPrefix(self.Phone, "+")
 	} else if prevState != nil {
 		profile.Phone = prevState.Phone
-	}
-	profile.Username = self.Username
-	if self.Username == "" && len(self.Usernames) > 0 {
-		profile.Username = self.Usernames[0].Username
 	}
 	if ghost != nil {
 		profile.Avatar = ghost.AvatarMXC
@@ -523,13 +637,26 @@ func (tc *TelegramClient) Connect(ctx context.Context) {
 	tc.clientCancel = cancel
 	tc.clientDone.Clear()
 	tc.clientInitialized.Clear()
+	tc.resolver.reset()
 	go tc.runInBackground(ctx)
 }
 
 func (tc *TelegramClient) runInBackground(ctx context.Context) {
 	log := zerolog.Ctx(ctx)
 	err := tc.client.Run(ctx, func(ctx context.Context) error {
+		tc.notifyDefaultsLock.Lock()
+		clear(tc.notifyDefaults)
+		tc.notifyDefaultsRetryAt = time.Time{}
+		tc.notifyDefaultsLock.Unlock()
+		if !tc.metadata.IsBot {
+			for _, scope := range []tg.InputNotifyPeerClass{&tg.InputNotifyUsers{}, &tg.InputNotifyChats{}, &tg.InputNotifyBroadcasts{}} {
+				tc.getNotifyDefaults(ctx, scope)
+			}
+		}
 		tc.clientInitialized.Set()
+		if tc.reactionCapsStale.CompareAndSwap(true, false) {
+			go tc.resendCapabilities(ctx)
+		}
 		// If takeout dialog sync is enabled, we assume it'll resume from a getTakeoutID call.
 		// If not, resume dialog sync manually here.
 		if !tc.isNewLogin && !tc.main.Config.Takeout.DialogSync && !tc.metadata.IsBot {
@@ -585,6 +712,13 @@ func (tc *TelegramClient) IsLoggedIn() bool {
 		tc.metadata.Session.HasAuthKey()
 }
 
+func (tc *TelegramClient) GetUserID() networkid.UserID {
+	if tc == nil {
+		return ""
+	}
+	return tc.userID
+}
+
 func (tc *TelegramClient) LogoutRemote(ctx context.Context) {
 	log := zerolog.Ctx(ctx).With().
 		Str("action", "logout_remote").
@@ -600,7 +734,12 @@ func (tc *TelegramClient) LogoutRemote(ctx context.Context) {
 		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 
-		_, err := tc.client.API().AuthLogOut(ctx)
+		var err error
+		if tc.IsLoggedIn() {
+			_, err = tc.client.API().AuthLogOut(ctx)
+		} else {
+			err = tc.logoutWithNewClient(ctx)
+		}
 		if err != nil {
 			log.Err(err).Msg("failed to logout on Telegram")
 		}
@@ -626,6 +765,20 @@ func (tc *TelegramClient) LogoutRemote(ctx context.Context) {
 	}
 
 	log.Info().Msg("Logged out and deleted user state")
+}
+
+func (tc *TelegramClient) logoutWithNewClient(ctx context.Context) error {
+	client := telegram.NewClient(tc.main.Config.APIID, tc.main.Config.APIHash, telegram.Options{
+		CustomSessionStorage: &tc.metadata.Session,
+		Logger:               zap.New(zerozap.NewWithLevels(*zerolog.Ctx(ctx), zapLevelMap)),
+		Resolver:             tc.resolver,
+		Device:               tc.main.deviceConfig(),
+		NoUpdates:            true,
+	})
+	return client.Run(ctx, func(ctx context.Context) error {
+		_, err := client.API().AuthLogOut(ctx)
+		return err
+	})
 }
 
 func (tc *TelegramClient) IsThisUser(ctx context.Context, userID networkid.UserID) bool {

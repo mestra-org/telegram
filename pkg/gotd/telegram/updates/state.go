@@ -37,6 +37,8 @@ type internalState struct {
 	// Updates channel.
 	externalQueue chan tracedUpdate
 
+	deferred []tracedUpdate
+
 	// Updates from channel states
 	// during updates.getChannelDifference.
 	internalQueue chan tracedUpdate
@@ -53,16 +55,19 @@ type internalState struct {
 	savedCommunities     exmaps.Set[int64]
 
 	// Immutable fields.
-	client    API
-	log       *zap.Logger
-	handler   telegram.UpdateHandler
-	onTooLong func(channelID int64) error
-	storage   StateStorage
-	hasher    AccessHasher
-	selfID    int64
-	diffLim   int
-	wg        *errgroup.Group
-	tracer    trace.Tracer
+	client        API
+	log           *zap.Logger
+	handler       telegram.UpdateHandler
+	onTooLong     func(channelID int64) error
+	onStuck       func(stuck bool, err error)
+	onDiffTooLong func(ctx context.Context, date int) error
+	onEntities    func(ctx context.Context, users []tg.UserClass, chats []tg.ChatClass) error
+	storage       StateStorage
+	hasher        AccessHasher
+	selfID        int64
+	diffLim       int
+	wg            *errgroup.Group
+	tracer        trace.Tracer
 }
 
 type stateConfig struct {
@@ -74,6 +79,9 @@ type stateConfig struct {
 	Tracer           trace.Tracer
 	Handler          telegram.UpdateHandler
 	OnChannelTooLong func(channelID int64) error
+	OnDiffStuck      func(stuck bool, err error)
+	OnDiffTooLong    func(ctx context.Context, date int) error
+	OnEntities       func(ctx context.Context, users []tg.UserClass, chats []tg.ChatClass) error
 	Storage          StateStorage
 	Hasher           AccessHasher
 	SelfID           int64
@@ -93,16 +101,19 @@ func newState(ctx context.Context, cfg stateConfig) *internalState {
 		recentlyLeftChannels: exsync.NewSetWithItems(cfg.LeftChannels),
 		savedCommunities:     make(exmaps.Set[int64]),
 
-		client:    cfg.RawClient,
-		log:       cfg.Logger,
-		handler:   cfg.Handler,
-		onTooLong: cfg.OnChannelTooLong,
-		storage:   cfg.Storage,
-		hasher:    cfg.Hasher,
-		selfID:    cfg.SelfID,
-		diffLim:   cfg.DiffLimit,
-		wg:        cfg.WorkGroup,
-		tracer:    cfg.Tracer,
+		client:        cfg.RawClient,
+		log:           cfg.Logger,
+		handler:       cfg.Handler,
+		onTooLong:     cfg.OnChannelTooLong,
+		onStuck:       cfg.OnDiffStuck,
+		onDiffTooLong: cfg.OnDiffTooLong,
+		onEntities:    cfg.OnEntities,
+		storage:       cfg.Storage,
+		hasher:        cfg.Hasher,
+		selfID:        cfg.SelfID,
+		diffLim:       cfg.DiffLimit,
+		wg:            cfg.WorkGroup,
+		tracer:        cfg.Tracer,
 	}
 	s.pts = newSequenceBox(sequenceConfig{
 		InitialState: cfg.State.Pts,
@@ -126,7 +137,7 @@ func newState(ctx context.Context, cfg stateConfig) *internalState {
 		if info.Pts == -1 {
 			continue
 		}
-		s.createAndRunChannelState(ctx, id, info.AccessHash, info.Pts)
+		s.createAndRunChannelState(ctx, id, info.AccessHash, info.Pts, false)
 	}
 
 	return s
@@ -175,6 +186,13 @@ func (s *internalState) Run(ctx context.Context) error {
 	}
 
 	for {
+		for len(s.deferred) > 0 {
+			u := s.deferred[0]
+			s.deferred = s.deferred[1:]
+			if err = s.handleUpdates(trace.ContextWithSpanContext(ctx, u.span), u.update); err != nil {
+				return fmt.Errorf("handleUpdates for deferred update failed: %w", err)
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("parent context cancelled: %w", ctx.Err())
@@ -215,8 +233,7 @@ func (s *internalState) handleUpdates(ctx context.Context, u tg.UpdatesClass) er
 
 	switch u := u.(type) {
 	case *tg.Updates:
-		s.saveUserHashes(ctx, u.Users)
-		s.saveChannelHashes(ctx, u.Chats)
+		s.handleEntities(ctx, u.Users, u.Chats)
 		return s.handleSeq(ctx, &tg.UpdatesCombined{
 			Updates:  u.Updates,
 			Users:    u.Users,
@@ -226,8 +243,7 @@ func (s *internalState) handleUpdates(ctx context.Context, u tg.UpdatesClass) er
 			SeqStart: u.Seq,
 		})
 	case *tg.UpdatesCombined:
-		s.saveUserHashes(ctx, u.Users)
-		s.saveChannelHashes(ctx, u.Chats)
+		s.handleEntities(ctx, u.Users, u.Chats)
 		return s.handleSeq(ctx, u)
 	case *tg.UpdateShort:
 		return s.handleUpdates(ctx, &tg.UpdatesCombined{
@@ -280,6 +296,14 @@ func (s *internalState) handleUpdates(ctx context.Context, u tg.UpdatesClass) er
 		return nil
 	default:
 		panic(fmt.Sprintf("unexpected update type: %T", u))
+	}
+}
+
+func (s *internalState) handleEntities(ctx context.Context, users []tg.UserClass, chats []tg.ChatClass) {
+	s.saveUserHashes(ctx, users)
+	s.saveChannelHashes(ctx, chats)
+	if err := s.onEntities(ctx, users, chats); err != nil {
+		s.log.Error("Handle entities error", zap.Error(err))
 	}
 }
 
@@ -417,16 +441,30 @@ func (s *internalState) handleChannel(ctx context.Context, channelID int64, date
 
 		if !found {
 			localPts = pts - ptsCount
-			if err := s.storage.SetChannelPts(ctx, s.selfID, channelID, localPts); err != nil {
-				s.log.Error("SetChannelPts error", zap.Error(err))
-			}
 		}
 
 		s.log.Info("Adding new channel state", zap.Int64("channel_id", channelID), zap.Int("local_pts", localPts), zap.Int("remote_pts", pts))
-		state = s.createAndRunChannelState(ctx, channelID, accessHash, localPts)
+		state = s.createAndRunChannelState(ctx, channelID, accessHash, localPts, !found)
 	}
 
-	return state.Push(ctx, cu)
+	return s.pushToChannel(ctx, state, cu)
+}
+
+func (s *internalState) pushToChannel(ctx context.Context, state *channelState, cu channelUpdate) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-state.runCtx.Done():
+			return nil
+		case state.updates <- cu:
+			return nil
+		case u := <-s.externalQueue:
+			s.deferred = append(s.deferred, u)
+		case u := <-s.internalQueue:
+			s.deferred = append(s.deferred, u)
+		}
+	}
 }
 
 func (s *internalState) RemoveChannel(channelID int64, reason error) {
@@ -443,7 +481,7 @@ func (s *internalState) RemoveChannel(channelID int64, reason error) {
 	state.stop(fmt.Errorf("%w: %w", ErrRemoveChannelState, reason))
 }
 
-func (s *internalState) createAndRunChannelState(ctx context.Context, channelID, accessHash int64, initialPts int) (state *channelState) {
+func (s *internalState) createAndRunChannelState(ctx context.Context, channelID, accessHash int64, initialPts int, resync bool) (state *channelState) {
 	state = newChannelState(ctx, channelStateConfig{
 		Out:              s.internalQueue,
 		InitialPts:       initialPts,
@@ -455,6 +493,7 @@ func (s *internalState) createAndRunChannelState(ctx context.Context, channelID,
 		RawClient:        s.client,
 		Handler:          s.handler,
 		OnChannelTooLong: s.onTooLong,
+		OnEntities:       s.onEntities,
 		Logger:           s.log.Named("channel").With(zap.Int64("channel_id", channelID)),
 		Tracer:           s.tracer,
 	})
@@ -462,7 +501,7 @@ func (s *internalState) createAndRunChannelState(ctx context.Context, channelID,
 	s.channels[channelID] = state
 	s.channelsLock.Unlock()
 	s.wg.Go(func() error {
-		err := state.Run(ctx)
+		err := state.Run(ctx, resync)
 		if errors.Is(err, ErrRemoveChannelState) {
 			s.channelsLock.Lock()
 			delete(s.channels, channelID)
@@ -479,27 +518,91 @@ func (s *internalState) createAndRunChannelState(ctx context.Context, channelID,
 	return state
 }
 
-func (s *internalState) getDifferenceWithRetry(ctx context.Context, date int) (diff tg.UpdatesDifferenceClass, err error) {
-	for {
-		diff, err = s.client.UpdatesGetDifference(ctx, &tg.UpdatesGetDifferenceRequest{
+func (s *internalState) getDifferenceWithRetry(ctx context.Context, date int) (tg.UpdatesDifferenceClass, error) {
+	log := s.log.With(zap.Int("pts", s.pts.State()), zap.Int("qts", s.qts.State()), zap.Int("date", date))
+	return retryDifference(ctx, log, s.onStuck, isFatalError, s.waitToRetryDifference, func() (tg.UpdatesDifferenceClass, error) {
+		return s.client.UpdatesGetDifference(ctx, &tg.UpdatesGetDifferenceRequest{
 			Pts:  s.pts.State(),
 			Qts:  s.qts.State(),
 			Date: date,
 		})
-		if err == nil || isFatalError(err) {
+	})
+}
+
+func retryDifference[T any](
+	ctx context.Context,
+	log *zap.Logger,
+	onStuck func(stuck bool, err error),
+	isFatal func(err error) bool,
+	wait func(ctx context.Context, dur time.Duration) error,
+	get func() (T, error),
+) (diff T, err error) {
+	var failingSince time.Time
+	reportedStuck := false
+	retryDelay := 5 * time.Second
+	for {
+		diff, err = get()
+		if err == nil {
+			if reportedStuck {
+				onStuck(false, nil)
+			}
+			return diff, nil
+		} else if isFatal(err) {
 			return diff, err
+		}
+		if failingSince.IsZero() {
+			failingSince = time.Now()
+		} else if !reportedStuck && time.Since(failingSince) > 3*time.Minute {
+			if onStuck == nil {
+				return diff, err
+			}
+			reportedStuck = true
+			onStuck(true, err)
 		}
 		dur, ok := tgerr.AsFloodWait(err)
 		if ok {
-			s.log.Warn("Flood wait error while getting difference", zap.Duration("wait", dur))
+			log.Warn("Flood wait error while getting difference", zap.Duration("wait", dur))
 		} else {
-			s.log.Error("Failed to get difference, retrying in 5 seconds...", zap.Error(err))
-			dur = 5 * time.Second
+			dur = retryDelay
+			retryDelay = min(retryDelay*2, time.Minute)
+			level := zap.ErrorLevel
+			if errors.Is(err, context.Canceled) {
+				level = zap.WarnLevel
+			}
+			log.Log(level, "Failed to get difference, retrying",
+				zap.Error(err),
+				zap.Duration("retry_in", dur),
+				zap.Time("failing_since", failingSince),
+			)
 		}
+		if err = wait(ctx, dur); err != nil {
+			return diff, err
+		}
+	}
+}
+
+func isFatalChannelDifferenceError(err error) bool {
+	if _, ok := tgerr.AsFloodWait(err); ok {
+		return false
+	} else if rpcErr, ok := tgerr.As(err); ok && rpcErr.Code > 0 && rpcErr.Code < 500 {
+		return true
+	}
+	return isFatalError(err)
+}
+
+func (s *internalState) waitToRetryDifference(ctx context.Context, dur time.Duration) error {
+	timer := time.NewTimer(dur)
+	defer timer.Stop()
+	for {
 		select {
-		case <-time.After(dur):
+		case <-timer.C:
+			return nil
+		case u := <-s.externalQueue:
+			s.deferred = append(s.deferred, u)
+		case u := <-s.internalQueue:
+			s.deferred = append(s.deferred, u)
 		case <-ctx.Done():
-			return nil, fmt.Errorf("context canceled while waiting to retry: %w", ctx.Err())
+			return fmt.Errorf("context canceled while waiting to retry: %w", ctx.Err())
 		}
 	}
 }
@@ -535,8 +638,9 @@ func (s *internalState) getDifference(ctx context.Context) error {
 
 	switch diff := diff.(type) {
 	case *tg.UpdatesDifference:
+		s.handleEntities(ctx, diff.Users, diff.Chats)
 		if len(diff.OtherUpdates) > 0 {
-			if err := s.handleUpdates(ctx, &tg.UpdatesCombined{
+			if err := s.handleSeq(ctx, &tg.UpdatesCombined{
 				Updates: diff.OtherUpdates,
 				Users:   diff.Users,
 				Chats:   diff.Chats,
@@ -573,8 +677,9 @@ func (s *internalState) getDifference(ctx context.Context) error {
 
 	// Incomplete list of occurred events.
 	case *tg.UpdatesDifferenceSlice:
+		s.handleEntities(ctx, diff.Users, diff.Chats)
 		if len(diff.OtherUpdates) > 0 {
-			if err := s.handleUpdates(ctx, &tg.UpdatesCombined{
+			if err := s.handleSeq(ctx, &tg.UpdatesCombined{
 				Updates: diff.OtherUpdates,
 				Users:   diff.Users,
 				Chats:   diff.Chats,
@@ -602,6 +707,9 @@ func (s *internalState) getDifference(ctx context.Context) error {
 
 	// The difference is too long, and the specified internalState must be used to refetch updates.
 	case *tg.UpdatesDifferenceTooLong:
+		if err := s.waitForDiffTooLong(ctx, s.date); err != nil {
+			return err
+		}
 		if err := s.storage.SetPts(ctx, s.selfID, diff.Pts); err != nil {
 			s.log.Error("SetPts error", zap.Error(err))
 		}
@@ -610,6 +718,25 @@ func (s *internalState) getDifference(ctx context.Context) error {
 
 	default:
 		return errors.Errorf("unexpected diff type: %T", diff)
+	}
+}
+
+func (s *internalState) waitForDiffTooLong(ctx context.Context, date int) error {
+	done := make(chan error, 1)
+	go func() {
+		done <- s.onDiffTooLong(ctx, date)
+	}()
+	for {
+		select {
+		case err := <-done:
+			return err
+		case u := <-s.externalQueue:
+			s.deferred = append(s.deferred, u)
+		case u := <-s.internalQueue:
+			s.deferred = append(s.deferred, u)
+		case <-ctx.Done():
+			return fmt.Errorf("context canceled while waiting for difference too long callback: %w", ctx.Err())
+		}
 	}
 }
 

@@ -112,23 +112,7 @@ func (tc *TelegramClient) syncChats(ctx context.Context, takeoutID int64, onLogi
 			Int("update_limit", updateLimit).
 			Int("create_limit", createLimit).
 			Msg("Fetching dialogs")
-		dialogs, err := APICallWithUpdates(ctx, tc, func() (tg.ModifiedMessagesDialogs, error) {
-			var dialogs tg.MessagesDialogsBox
-			retry := true
-			attempts := 0
-			var err error
-			for retry && attempts < 5 {
-				retry, err = tgerr.FloodWait(ctx, tc.client.Invoke(ctx, wrappedReq, &dialogs))
-				attempts++
-			}
-			if err != nil {
-				return nil, err
-			} else if modified, ok := dialogs.Dialogs.AsModified(); !ok {
-				return nil, fmt.Errorf("unexpected response type: %T", dialogs.Dialogs)
-			} else {
-				return modified, nil
-			}
-		})
+		dialogs, err := tc.getDialogs(ctx, wrappedReq)
 		if err != nil {
 			return fmt.Errorf("failed to get dialogs: %w", err)
 		} else if len(dialogs.GetDialogs()) == 0 {
@@ -187,6 +171,78 @@ func (tc *TelegramClient) syncChats(ctx context.Context, takeoutID int64, onLogi
 	}
 	log.Info().Msg("Finished dialog sync")
 	return nil
+}
+
+func (tc *TelegramClient) getDialogs(ctx context.Context, req bin.Object) (tg.ModifiedMessagesDialogs, error) {
+	return APICallWithUpdates(ctx, tc, func() (tg.ModifiedMessagesDialogs, error) {
+		var dialogs tg.MessagesDialogsBox
+		retry := true
+		attempts := 0
+		var err error
+		for retry && attempts < 5 {
+			retry, err = tgerr.FloodWait(ctx, tc.client.Invoke(ctx, req, &dialogs))
+			attempts++
+		}
+		if err != nil {
+			return nil, err
+		} else if modified, ok := dialogs.Dialogs.AsModified(); !ok {
+			return nil, fmt.Errorf("unexpected response type: %T", dialogs.Dialogs)
+		} else {
+			return modified, nil
+		}
+	})
+}
+
+func (tc *TelegramClient) onDifferenceTooLong(ctx context.Context, date int) error {
+	if tc.metadata.IsBot {
+		return nil
+	}
+	log := tc.userLogin.Log.With().Str("action", "resync chats after difference too long").Int("since", date).Logger()
+	ctx = log.WithContext(ctx)
+	req := tg.MessagesGetDialogsRequest{OffsetPeer: &tg.InputPeerEmpty{}, Limit: 100}
+	var prevCursor networkid.PortalID
+	for {
+		log.Debug().Stringer("request", &req).Msg("Fetching dialogs")
+		dialogs, err := tc.getDialogs(ctx, &req)
+		if err != nil {
+			return fmt.Errorf("failed to get dialogs: %w", err)
+		}
+		messageDates := make(map[networkid.MessageID]int, len(dialogs.GetMessages()))
+		for _, msg := range dialogs.GetMessages() {
+			if notEmpty, ok := msg.AsNotEmpty(); ok {
+				messageDates[ids.GetMessageIDFromMessage(msg)] = notEmpty.GetDate()
+			}
+		}
+		dialogList := dialogs.GetDialogs()
+		var changedDialogs []*tg.Dialog
+		for _, rawDialog := range dialogList {
+			dialog, ok := rawDialog.(*tg.Dialog)
+			if !ok || messageDates[ids.MakeMessageID(dialog.Peer, dialog.TopMessage)] < date {
+				continue
+			}
+			if _, isChannel := dialog.Peer.(*tg.PeerChannel); !isChannel {
+				changedDialogs = append(changedDialogs, dialog)
+			}
+		}
+		for _, dialog := range changedDialogs {
+			if err = tc.handleDialogs(ctx, []tg.DialogClass{dialog}, dialogs, -1); err != nil {
+				log.Err(err).Stringer("peer", dialog.Peer).Msg("Failed to resync dialog")
+			}
+		}
+		if len(dialogList) == 0 {
+			return nil
+		}
+		req.OffsetID, req.OffsetDate = getDialogOffset(dialogList, dialogs.GetMessages())
+		cursorPortalID := tc.dialogToPortalKey(dialogList[len(dialogList)-1]).ID
+		if req.OffsetDate < date || cursorPortalID == prevCursor {
+			return nil
+		}
+		prevCursor = cursorPortalID
+		req.OffsetPeer, _, err = tc.inputPeerForPortalID(ctx, cursorPortalID)
+		if err != nil {
+			return fmt.Errorf("failed to get input peer for pagination: %w", err)
+		}
+	}
 }
 
 func (tc *TelegramClient) dialogToPortalKey(dialog tg.DialogClass) networkid.PortalKey {
@@ -332,6 +388,7 @@ func (tc *TelegramClient) syncNormalDialog(
 	}
 
 	var chatInfo *bridgev2.ChatInfo
+	var forum *tg.Channel
 	switch peer := dialog.Peer.(type) {
 	case *tg.PeerUser:
 		switch user := users[peer.UserID].(type) {
@@ -385,6 +442,9 @@ func (tc *TelegramClient) syncNormalDialog(
 			if err != nil {
 				log.Err(err).Msg("Failed to get channel members")
 			}
+			if channel.Forum {
+				forum = channel
+			}
 		case *tg.ChannelForbidden:
 			log.Debug().
 				Int64("channel_id", peer.ChannelID).
@@ -421,7 +481,12 @@ func (tc *TelegramClient) syncNormalDialog(
 		}
 	}
 
-	tc.fillUserLocalMeta(chatInfo, dialog)
+	var broadcast bool
+	if peer, ok := dialog.Peer.(*tg.PeerChannel); ok {
+		channel, ok := chats[peer.ChannelID].(*tg.Channel)
+		broadcast = ok && channel.Broadcast
+	}
+	tc.fillUserLocalMeta(ctx, chatInfo, dialog, notifyScopeForPeer(dialog.Peer, broadcast))
 
 	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatResync{
 		ChatInfo: chatInfo,
@@ -437,8 +502,10 @@ func (tc *TelegramClient) syncNormalDialog(
 			if latestMessage == nil {
 				return true, nil
 			}
-			_, latestMessageID, err := ids.ParseMessageID(latestMessage.ID)
+			latestMessageID, err := tc.getLastTelegramMessageID(ctx, latestMessage)
 			if err != nil {
+				return false, err
+			} else if latestMessageID == 0 {
 				// The latest bridged message is a call log or pre-supergroup-migration message
 				if topMessage == nil {
 					return false, nil
@@ -456,6 +523,16 @@ func (tc *TelegramClient) syncNormalDialog(
 		return err
 	}
 
+	if peer, ok := dialog.Peer.(*tg.PeerChannel); ok && dialog.Pts > 0 {
+		if pts, found, err := tc.ScopedStore.GetChannelPts(ctx, tc.telegramUserID, peer.ChannelID); err != nil {
+			log.Err(err).Msg("Failed to get stored channel pts")
+		} else if !found || pts == -1 {
+			if err = tc.ScopedStore.SetChannelPts(ctx, tc.telegramUserID, peer.ChannelID, dialog.Pts); err != nil {
+				log.Err(err).Msg("Failed to store channel pts from dialog")
+			}
+		}
+	}
+
 	// Generate a read receipt from the last known read message id
 	res = tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.Receipt{
 		EventMeta: simplevent.EventMeta{
@@ -469,7 +546,143 @@ func (tc *TelegramClient) syncNormalDialog(
 	if err = resultToError(res); err != nil {
 		return err
 	}
+	if user, ok := dialog.Peer.(*tg.PeerUser); ok && user.UserID != tc.telegramUserID && dialog.ReadOutboxMaxID > 0 {
+		res = tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.Receipt{
+			EventMeta: simplevent.EventMeta{
+				Type:      bridgev2.RemoteEventReadReceipt,
+				PortalKey: portalKey,
+				Sender:    tc.senderForUserID(user.UserID),
+			},
+			LastTarget:          ids.MakeMessageID(portalKey, dialog.ReadOutboxMaxID),
+			ReadUpToStreamOrder: int64(dialog.ReadOutboxMaxID),
+		})
+		if err = resultToError(res); err != nil {
+			return err
+		}
+	}
+	if forum != nil && !tc.metadata.IsBot {
+		if err = tc.syncForumTopics(ctx, forum.AsInputPeer(), 0); err != nil {
+			log.Err(err).Msg("Failed to sync forum topics")
+		}
+	}
 	return nil
+}
+
+func (tc *TelegramClient) syncForumTopics(ctx context.Context, peer *tg.InputPeerChannel, minTopMessage int, floodWaitOpts ...tgerr.FloodWaitOption) error {
+	updateLimit := tc.main.Config.Sync.TopicUpdateLimit
+	createLimit := tc.main.Config.Sync.TopicCreateLimit
+	req := tg.MessagesGetForumTopicsRequest{Peer: peer}
+	fetched := 0
+	for updateLimit != 0 {
+		req.Limit = 100
+		if updateLimit > 0 {
+			req.Limit = min(100, updateLimit)
+		}
+		resp, err := APICallWithUpdates(ctx, tc, func() (resp *tg.MessagesForumTopics, err error) {
+			retry := true
+			for attempts := 0; retry && attempts < 5; attempts++ {
+				resp, err = tc.client.API().MessagesGetForumTopics(ctx, &req)
+				retry, err = tgerr.FloodWait(ctx, err, floodWaitOpts...)
+			}
+			return
+		})
+		if err != nil {
+			return fmt.Errorf("failed to get forum topics: %w", err)
+		}
+		var channel *tg.Channel
+		for _, chat := range resp.Chats {
+			if chat.GetID() == peer.ChannelID {
+				channel, _ = chat.(*tg.Channel)
+			}
+		}
+		if channel == nil {
+			return fmt.Errorf("channel %d not found in forum topics response", peer.ChannelID)
+		}
+		fetched += len(resp.Topics)
+		var lastTopic *tg.ForumTopic
+		for _, rawTopic := range resp.Topics {
+			topic, ok := rawTopic.(*tg.ForumTopic)
+			if !ok {
+				continue
+			}
+			lastTopic = topic
+			if topic.ID == 1 {
+				continue
+			} else if updateLimit == 0 {
+				return nil
+			}
+			updateLimit = subtractLimit(updateLimit, 1)
+			allowCreate := createLimit != 0
+			createLimit = subtractLimit(createLimit, 1)
+			if topic.TopMessage <= minTopMessage {
+				continue
+			}
+			if err = tc.main.Store.Topic.Add(ctx, channel.ID, topic.ID); err != nil {
+				return fmt.Errorf("failed to store topic %d: %w", topic.ID, err)
+			}
+			portalKey := tc.makePortalKeyFromID(ids.PeerTypeChannel, channel.ID, topic.ID)
+			res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatResync{
+				EventMeta: simplevent.EventMeta{
+					Type: bridgev2.RemoteEventChatResync,
+					LogContext: func(c zerolog.Context) zerolog.Context {
+						return c.Str("update", "sync").Int("topic_id", topic.ID)
+					},
+					PortalKey:    portalKey,
+					CreatePortal: allowCreate,
+				},
+				GetChatInfoFunc: func(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
+					info, mfm, err := tc.wrapChatInfo(portal.ID, channel)
+					if err != nil {
+						return nil, fmt.Errorf("%w: %w", ErrChatInfoUnavailable, err)
+					}
+					tc.overrideChatInfoWithTopic(info, channel.ID, topic)
+					if err = tc.fillTopicMembers(ctx, channel.ID, mfm, info.Members); err != nil {
+						zerolog.Ctx(ctx).Err(err).Msg("Failed to get channel members")
+					}
+					return info, nil
+				},
+				CheckNeedsBackfillFunc: func(ctx context.Context, latestMessage *database.Message) (bool, error) {
+					if latestMessage == nil {
+						return true, nil
+					}
+					_, latestMessageID, err := ids.ParseMessageID(latestMessage.ID)
+					return err != nil || topic.TopMessage > latestMessageID, nil
+				},
+			})
+			if err = resultToError(res); err != nil {
+				return err
+			}
+			if err = tc.onOwnReadReceipt(portalKey, topic.ReadInboxMaxID); err != nil {
+				return err
+			}
+		}
+		if lastTopic == nil || fetched >= resp.Count || (!resp.OrderByCreateDate && lastTopic.TopMessage <= minTopMessage) {
+			return nil
+		}
+		req.OffsetTopic, req.OffsetID, req.OffsetDate = lastTopic.ID, lastTopic.TopMessage, lastTopic.Date
+		if !resp.OrderByCreateDate {
+			for _, msg := range resp.Messages {
+				if notEmpty, ok := msg.AsNotEmpty(); ok && msg.GetID() == lastTopic.TopMessage {
+					req.OffsetDate = notEmpty.GetDate()
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (tc *TelegramClient) syncForumTopicsInBackground(ctx context.Context, channelID int64) {
+	log := zerolog.Ctx(ctx).With().Int64("channel_id", channelID).Logger()
+	ctx = log.WithContext(tc.clientCtx)
+	go func() {
+		if channel, err := tc.getSingleChannel(ctx, channelID); err != nil {
+			log.Err(err).Msg("Failed to get channel to sync forum topics")
+		} else if channel.Forum && !channel.Left {
+			if err = tc.syncForumTopics(ctx, channel.AsInputPeer(), 0); err != nil {
+				log.Err(err).Msg("Failed to sync forum topics")
+			}
+		}
+	}()
 }
 
 func (tc *TelegramClient) syncCommunityDialog(ctx context.Context, dialog *tg.DialogCommunity, chats map[int64]tg.ChatClass) error {
@@ -502,7 +715,7 @@ func (tc *TelegramClient) syncCommunityDialog(ctx context.Context, dialog *tg.Di
 		return nil
 	}
 
-	tc.fillUserLocalMeta(chatInfo, dialog)
+	tc.fillUserLocalMeta(ctx, chatInfo, dialog, &tg.InputNotifyChats{})
 
 	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatResync{
 		ChatInfo: chatInfo,
@@ -516,4 +729,13 @@ func (tc *TelegramClient) syncCommunityDialog(ctx context.Context, dialog *tg.Di
 		},
 	})
 	return resultToError(res)
+}
+
+func (tc *TelegramClient) getChatInfoAndSyncForumTopics(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
+	info, err := tc.GetChatInfo(ctx, portal)
+	if err == nil && portal.Metadata.(*PortalMetadata).IsForumGeneral && !tc.metadata.IsBot {
+		_, channelID, _, _ := ids.ParsePortalID(portal.ID)
+		tc.syncForumTopicsInBackground(ctx, channelID)
+	}
+	return info, err
 }

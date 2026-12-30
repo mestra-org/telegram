@@ -20,8 +20,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"sync"
 	"time"
 
+	"github.com/rs/zerolog"
+	"go.mau.fi/util/exslices"
+	"go.mau.fi/util/ffmpeg"
 	"go.mau.fi/util/jsontime"
 	"go.mau.fi/util/ptr"
 	"go.mau.fi/util/variationselector"
@@ -63,14 +67,15 @@ func (tc *TelegramConnector) GetCapabilities() *bridgev2.NetworkGeneralCapabilit
 }
 
 func (tc *TelegramConnector) GetBridgeInfoVersion() (info, capabilities int) {
-	return 1, 14
+	return 1, 22
 }
 
 // TODO get these from getConfig instead of hardcoding?
 
 const MaxTextLength = 4096
 const MaxCaptionLength = 1024
-const MaxFileSize = 2 * 1024 * 1024 * 1024
+const MaxFileSize = 2000 * 1024 * 1024
+const EditMaxAge = 48 * time.Hour
 
 var formattingCaps = event.FormattingFeatureMap{
 	event.FmtBold:               event.CapLevelFullySupported,
@@ -109,7 +114,9 @@ var fileCaps = event.FileFeatureMap{
 	},
 	event.MsgVideo: {
 		MimeTypes: map[string]event.CapabilitySupportLevel{
-			"video/mp4": event.CapLevelFullySupported,
+			"video/mp4":       event.CapLevelFullySupported,
+			"video/quicktime": event.CapLevelFullySupported,
+			"video/*":         event.CapLevelPartialSupport,
 		},
 		Caption:          event.CapLevelFullySupported,
 		MaxCaptionLength: MaxCaptionLength,
@@ -119,7 +126,7 @@ var fileCaps = event.FileFeatureMap{
 		MimeTypes: map[string]event.CapabilitySupportLevel{
 			"audio/mpeg": event.CapLevelFullySupported,
 			"audio/mp4":  event.CapLevelFullySupported,
-			// TODO some other formats are probably supported too
+			"audio/*":    event.CapLevelPartialSupport,
 		},
 		Caption:          event.CapLevelFullySupported,
 		MaxCaptionLength: MaxCaptionLength,
@@ -164,8 +171,12 @@ var fileCaps = event.FileFeatureMap{
 	},
 }
 var premiumFileCaps event.FileFeatureMap
+var initCapsOnce sync.Once
 
-func init() {
+func initCaps() {
+	if ffmpeg.Supported() {
+		fileCaps[event.CapMsgSticker].MimeTypes["image/gif"] = event.CapLevelPartialSupport
+	}
 	premiumFileCaps = make(event.FileFeatureMap, len(fileCaps))
 	for k, v := range fileCaps {
 		cloned := ptr.Clone(v)
@@ -227,7 +238,10 @@ func viewLimitedFileCaps(base event.FileFeatureMap) event.FileFeatureMap {
 var telegramTimers = makeTimerList()
 
 func (tc *TelegramClient) GetCapabilities(ctx context.Context, portal *bridgev2.Portal) *event.RoomFeatures {
-	baseID := "fi.mau.telegram.capabilities.2026_10_11"
+	baseID := "fi.mau.telegram.capabilities.2026_11_18"
+	if ffmpeg.Supported() {
+		baseID += "+ffmpeg"
+	}
 	feat := &event.RoomFeatures{
 		Formatting:          formattingCaps,
 		File:                fileCaps,
@@ -241,6 +255,10 @@ func (tc *TelegramClient) GetCapabilities(ctx context.Context, portal *bridgev2.
 		ReactionCount:       1,
 		ReadReceipts:        true,
 		TypingNotifications: true,
+		Poll:                event.CapLevelFullySupported,
+		PollMaxOptions:      12,
+		PollOptionMaxLength: 100,
+		PollResultsAPI:      true,
 
 		DisappearingTimer: &event.DisappearingTimerCapability{
 			Types:  []event.DisappearingType{event.DisappearingTypeAfterSend},
@@ -249,15 +267,17 @@ func (tc *TelegramClient) GetCapabilities(ctx context.Context, portal *bridgev2.
 		State: event.StateFeatureMap{
 			event.StateRoomName.Type:                {Level: event.CapLevelFullySupported},
 			event.StateRoomAvatar.Type:              {Level: event.CapLevelFullySupported},
+			event.StateTopic.Type:                   {Level: event.CapLevelFullySupported},
 			event.StateBeeperDisappearingTimer.Type: {Level: event.CapLevelFullySupported},
 		},
 	}
-	// TODO non-admins can only edit messages within 48 hours
 
 	reactions := portal.Metadata.(*PortalMetadata).AllowedReactions
 	if reactions == nil {
 		baseID += "+reactions_any"
-		feat.AllowedReactions, feat.CustomEmojiReactions = tc.getAvailableReactionsForCapability(ctx)
+		var availableReactions []string
+		availableReactions, feat.CustomEmojiReactions = tc.getAvailableReactionsForCapability(ctx)
+		feat.AllowedReactions = exslices.CastFunc(availableReactions, variationselector.Add)
 		if len(feat.AllowedReactions) > 0 {
 			baseID += "+any_list_" + hashEmojiList(feat.AllowedReactions)
 		}
@@ -265,11 +285,8 @@ func (tc *TelegramClient) GetCapabilities(ctx context.Context, portal *bridgev2.
 		baseID += "+reactions_none"
 		feat.Reaction = event.CapLevelRejected
 	} else {
-		baseID += "+reactions_" + hashEmojiList(reactions)
-		feat.AllowedReactions = reactions
-	}
-	for i, react := range feat.AllowedReactions {
-		feat.AllowedReactions[i] = variationselector.Add(react)
+		feat.AllowedReactions = exslices.CastFunc(reactions, variationselector.Add)
+		baseID += "+reactions_" + hashEmojiList(feat.AllowedReactions)
 	}
 	if tc.isPremiumCache.Load() {
 		baseID += "+premium"
@@ -280,7 +297,7 @@ func (tc *TelegramClient) GetCapabilities(ctx context.Context, portal *bridgev2.
 	peerType, id, topicID, _ := ids.ParsePortalID(portal.ID)
 	switch peerType {
 	case ids.PeerTypeChat:
-		feat.ID += "minigroup"
+		baseID += "+minigroup"
 		feat.MemberActions = map[event.MemberAction]event.CapabilitySupportLevel{
 			event.MemberActionBan:    event.CapLevelFullySupported,
 			event.MemberActionInvite: event.CapLevelFullySupported,
@@ -290,8 +307,11 @@ func (tc *TelegramClient) GetCapabilities(ctx context.Context, portal *bridgev2.
 		// Minigroups can always be deleted, non-creators leave instead
 		feat.DeleteChat = true
 		feat.DeleteChatForEveryone = true
+		if !tc.metadata.IsBot {
+			feat.EditMaxAge = ptr.Ptr(jsontime.S(EditMaxAge))
+		}
 	case ids.PeerTypeChannel:
-		feat.ID += "channel"
+		baseID += "+channel"
 		feat.MemberActions = map[event.MemberAction]event.CapabilitySupportLevel{
 			event.MemberActionBan:    event.CapLevelFullySupported,
 			event.MemberActionKick:   event.CapLevelFullySupported,
@@ -301,11 +321,27 @@ func (tc *TelegramClient) GetCapabilities(ctx context.Context, portal *bridgev2.
 		// Group creators can delete the chat for everyone, unless it's a large channel
 		if portalMetadata.ParticipantsCount < 1000 || topicID > 0 {
 			feat.DeleteChatForEveryone = true
+		} else {
+			baseID += "+large"
 		}
 		// Anyone can delete a non-topic channel for themselves by leaving it
 		feat.DeleteChat = topicID == 0
+		if !tc.metadata.IsBot && portalMetadata.EditTimeLimit[tc.telegramUserID] {
+			baseID += "+edit_max_age"
+			feat.EditMaxAge = ptr.Ptr(jsontime.S(EditMaxAge))
+		}
 	case ids.PeerTypeUser:
 		baseID += "+dm"
+		isBot, isThreaded := tc.isBotUser(ctx, id)
+		if id == tc.telegramUserID || isBot {
+			baseID += "+polls"
+		} else {
+			feat.Poll = event.CapLevelRejected
+		}
+		if isThreaded {
+			baseID += "+threaded_bot"
+			feat.Thread = event.CapLevelFullySupported
+		}
 		feat.BlockUser = !tc.metadata.IsBot && id != tc.telegramUserID
 		feat.ReportSpam = feat.BlockUser
 		if !feat.BlockUser {
@@ -314,6 +350,7 @@ func (tc *TelegramClient) GetCapabilities(ctx context.Context, portal *bridgev2.
 		if !tc.metadata.IsBot && portal.ID != ids.MakePortalID(ids.PeerTypeUser, tc.telegramUserID) {
 			baseID += "+view_limited"
 			feat.File = viewLimitedFileCaps(feat.File)
+			feat.EditMaxAge = ptr.Ptr(jsontime.S(EditMaxAge))
 		}
 		feat.DeleteChat = true
 		feat.DeleteChatForEveryone = true
@@ -325,6 +362,7 @@ func (tc *TelegramClient) GetCapabilities(ctx context.Context, portal *bridgev2.
 		baseID += "+topic"
 		// TODO do topics have other changes?
 		delete(feat.State, event.StateRoomAvatar.Type)
+		delete(feat.State, event.StateTopic.Type)
 		delete(feat.State, event.StateBeeperDisappearingTimer.Type)
 		feat.DisappearingTimer = nil
 	} else if topicID == ids.TopicIDSpaceRoom {
@@ -332,6 +370,29 @@ func (tc *TelegramClient) GetCapabilities(ctx context.Context, portal *bridgev2.
 		feat = &event.RoomFeatures{}
 	}
 
+	if tc.metadata.IsBot {
+		baseID += "+bot"
+		feat.Poll = event.CapLevelUnsupported
+		feat.PollResultsAPI = false
+	}
+
 	feat.ID = baseID
 	return feat
+}
+
+func (tc *TelegramClient) resendCapabilities(ctx context.Context) {
+	log := zerolog.Ctx(ctx)
+	userPortals, err := tc.main.Bridge.DB.UserPortal.GetAllForLogin(ctx, tc.userLogin.UserLogin)
+	if err != nil {
+		log.Err(err).Msg("Failed to get portals to resend capabilities")
+		return
+	}
+	for _, up := range userPortals {
+		portal, err := tc.main.Bridge.GetExistingPortalByKey(ctx, up.Portal)
+		if err != nil {
+			log.Err(err).Object("portal_key", up.Portal).Msg("Failed to get portal to resend capabilities")
+		} else if portal != nil {
+			portal.UpdateCapabilities(ctx, tc.userLogin, true)
+		}
+	}
 }

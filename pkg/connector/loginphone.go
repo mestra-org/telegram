@@ -23,6 +23,7 @@ import (
 	"fmt"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/l10n"
 	"maunium.net/go/mautrix/bridgev2"
 
 	"go.mau.fi/mautrix-telegram/pkg/gotd/telegram/auth"
@@ -30,11 +31,12 @@ import (
 )
 
 const (
-	LoginStepIDPhoneNumber       = "fi.mau.telegram.login.phone_number"
-	LoginStepIDCode              = "fi.mau.telegram.login.code"
-	LoginStepIDCodeIncorrect     = "fi.mau.telegram.login.code.incorrect"
-	LoginStepIDPassword          = "fi.mau.telegram.login.password"
-	LoginStepIDPasswordIncorrect = "fi.mau.telegram.login.password.incorrect"
+	LoginStepIDPhoneNumber        = "fi.mau.telegram.login.phone_number"
+	LoginStepIDPhoneNumberInvalid = "fi.mau.telegram.login.phone_number.invalid"
+	LoginStepIDCode               = "fi.mau.telegram.login.code"
+	LoginStepIDCodeIncorrect      = "fi.mau.telegram.login.code.incorrect"
+	LoginStepIDPassword           = "fi.mau.telegram.login.password"
+	LoginStepIDPasswordIncorrect  = "fi.mau.telegram.login.password.incorrect"
 )
 
 type PhoneLogin struct {
@@ -42,6 +44,7 @@ type PhoneLogin struct {
 	phone         string
 	hash          string
 	codeSubmitted bool
+	codeType      tg.AuthSentCodeTypeClass
 }
 
 var (
@@ -69,17 +72,33 @@ func (pl *PhoneLogin) Start(ctx context.Context) (*bridgev2.LoginStep, error) {
 		StepID: LoginStepIDPhoneNumber,
 		UserInputParams: &bridgev2.LoginUserInputParams{
 			Fields: []bridgev2.LoginInputDataField{{
-				Type:        bridgev2.LoginInputFieldTypePhoneNumber,
-				ID:          LoginStepIDPhoneNumber,
-				Name:        "Phone number",
-				Description: "Include the country code with +",
+				Type:           bridgev2.LoginInputFieldTypePhoneNumber,
+				ID:             LoginStepIDPhoneNumber,
+				Name:           msgFieldPhoneName.Message(),
+				Description:    msgFieldPhoneDescription.Message(),
+				AutofillDomain: "telegram.org",
 			}},
 		},
 	}, nil
 }
 
+var phoneNumberInvalidStep = &bridgev2.LoginStep{
+	Type:         bridgev2.LoginStepTypeUserInput,
+	StepID:       LoginStepIDPhoneNumberInvalid,
+	Instructions: msgStepPhoneInvalidInstructions.Message(),
+	UserInputParams: &bridgev2.LoginUserInputParams{
+		Fields: []bridgev2.LoginInputDataField{{
+			Type:           bridgev2.LoginInputFieldTypePhoneNumber,
+			ID:             LoginStepIDPhoneNumber,
+			Name:           msgFieldPhoneName.Message(),
+			Description:    msgFieldPhoneDescription.Message(),
+			AutofillDomain: "telegram.org",
+		}},
+	},
+}
+
 func (pl *PhoneLogin) SubmitUserInput(ctx context.Context, input map[string]string) (*bridgev2.LoginStep, error) {
-	if pl.client == nil {
+	if pl.hash == "" {
 		return pl.submitNumber(ctx, input[LoginStepIDPhoneNumber])
 	} else if pl.codeSubmitted {
 		return pl.submitPassword(ctx, input[LoginStepIDPassword], pl.phone)
@@ -89,27 +108,28 @@ func (pl *PhoneLogin) SubmitUserInput(ctx context.Context, input map[string]stri
 }
 
 func phoneCodeStep(codeType tg.AuthSentCodeTypeClass) (*bridgev2.LoginStep, error) {
-	description := "The code was sent to the Telegram app on your phone"
+	description := msgFieldCodeDescriptionApp.Message()
 	switch typedCodeType := codeType.(type) {
 	case *tg.AuthSentCodeTypeSMS, *tg.AuthSentCodeTypeSMSWord, *tg.AuthSentCodeTypeSMSPhrase:
-		description = "The code was sent to your phone via SMS"
+		description = msgFieldCodeDescriptionSMS.Message()
 	case *tg.AuthSentCodeTypeCall:
-		description = "The code will be read to you in a phone call"
+		description = msgFieldCodeDescriptionCall.Message()
 	case *tg.AuthSentCodeTypeEmailCode:
-		description = fmt.Sprintf("The code was sent to your email (%s)", typedCodeType.EmailPattern)
+		description = msgFieldCodeDescriptionEmail.Render(l10n.Params{"email": typedCodeType.EmailPattern})
 	case *tg.AuthSentCodeTypeFragmentSMS:
-		description = fmt.Sprintf("The code was sent to your Fragment account (%s)", typedCodeType.URL)
+		description = msgFieldCodeDescriptionFragment.Render(l10n.Params{"url": typedCodeType.URL})
 	case *tg.AuthSentCodeTypeSetUpEmailRequired:
 		return nil, ErrLoginEmailRequired
 	}
 	return &bridgev2.LoginStep{
-		Type:   bridgev2.LoginStepTypeUserInput,
-		StepID: LoginStepIDCode,
+		Type:         bridgev2.LoginStepTypeUserInput,
+		StepID:       LoginStepIDCode,
+		Instructions: msgStepCodeInstructions.Message(),
 		UserInputParams: &bridgev2.LoginUserInputParams{
 			Fields: []bridgev2.LoginInputDataField{{
 				Type:        bridgev2.LoginInputFieldType2FACode,
 				ID:          LoginStepIDCode,
-				Name:        "Code",
+				Name:        msgFieldCodeName.Message(),
 				Description: description,
 			}},
 		},
@@ -119,12 +139,12 @@ func phoneCodeStep(codeType tg.AuthSentCodeTypeClass) (*bridgev2.LoginStep, erro
 var phoneCodeIncorrectStep = &bridgev2.LoginStep{
 	Type:         bridgev2.LoginStepTypeUserInput,
 	StepID:       LoginStepIDCodeIncorrect,
-	Instructions: "Incorrect code",
+	Instructions: msgStepCodeIncorrectInstructions.Message(),
 	UserInputParams: &bridgev2.LoginUserInputParams{
 		Fields: []bridgev2.LoginInputDataField{{
 			Type: bridgev2.LoginInputFieldType2FACode,
 			ID:   LoginStepIDCode,
-			Name: "Code",
+			Name: msgFieldCodeName.Message(),
 		}},
 	},
 }
@@ -136,18 +156,23 @@ func (pl *PhoneLogin) submitNumber(ctx context.Context, phone string) (*bridgev2
 	log := zerolog.Ctx(ctx).With().Str("component", "phone login").Logger()
 	ctx = log.WithContext(ctx)
 	pl.phone = phone
-	err := pl.makeClient(ctx, nil)
-	if err != nil {
-		return nil, err
+	if pl.client == nil {
+		err := pl.makeClient(ctx, nil)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	sentCode, err := pl.client.Auth().SendCode(ctx, pl.phone, auth.SendCodeOptions{})
-	if err != nil {
-		return nil, loginRespError(err)
+	if tg.IsPhoneNumberInvalid(err) {
+		return phoneNumberInvalidStep, nil
+	} else if err != nil {
+		return nil, loginRespError(ctx, err)
 	}
 	switch s := sentCode.(type) {
 	case *tg.AuthSentCode:
 		pl.hash = s.PhoneCodeHash
+		pl.codeType = s.Type
 		log.Debug().
 			Type("code_type", s.Type).
 			Type("next_type", s.NextType).
@@ -171,6 +196,8 @@ func (pl *PhoneLogin) submitNumber(ctx context.Context, phone string) (*bridgev2
 func (pl *PhoneLogin) submitCode(ctx context.Context, code string) (*bridgev2.LoginStep, error) {
 	if pl.client == nil {
 		return nil, fmt.Errorf("unexpected state: client is nil when submitting phone code")
+	} else if code == "" {
+		return phoneCodeStep(pl.codeType)
 	}
 	authorization, err := pl.client.Auth().SignIn(ctx, pl.phone, code, pl.hash)
 	if errors.Is(err, auth.ErrPasswordAuthNeeded) {
@@ -181,7 +208,7 @@ func (pl *PhoneLogin) submitCode(ctx context.Context, code string) (*bridgev2.Lo
 	} else if errors.Is(err, &auth.SignUpRequired{}) {
 		return nil, ErrSignUpNotSupported
 	} else if err != nil {
-		return nil, loginRespError(fmt.Errorf("failed to submit code: %w", err))
+		return nil, loginRespError(ctx, fmt.Errorf("failed to submit code: %w", err))
 	}
 	return pl.finalizeLogin(ctx, authorization, &UserLoginMetadata{LoginPhone: pl.phone})
 }

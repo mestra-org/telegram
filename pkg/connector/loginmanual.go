@@ -19,15 +19,18 @@ package connector
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 
 	"github.com/rs/zerolog"
+	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 )
 
 const (
 	LoginStepIDManualSession = "fi.mau.telegram.login.manual_session"
 )
+
+var ErrInvalidSessionData = bridgev2.RespError(mautrix.MInvalidParam.WithMessage("Invalid session data")).
+	WithLoginErrorKind(mautrix.LoginErrorKindUserInput)
 
 type ManualLogin struct {
 	*baseLogin
@@ -37,14 +40,13 @@ var _ bridgev2.LoginProcessUserInput = (*ManualLogin)(nil)
 
 func (ml *ManualLogin) Start(ctx context.Context) (*bridgev2.LoginStep, error) {
 	return &bridgev2.LoginStep{
-		Type:         bridgev2.LoginStepTypeUserInput,
-		StepID:       LoginStepIDManualSession,
-		Instructions: "",
+		Type:   bridgev2.LoginStepTypeUserInput,
+		StepID: LoginStepIDManualSession,
 		UserInputParams: &bridgev2.LoginUserInputParams{
 			Fields: []bridgev2.LoginInputDataField{{
 				Type:    bridgev2.LoginInputFieldTypeToken,
 				ID:      LoginStepIDManualSession,
-				Name:    "Session data JSON",
+				Name:    msgFieldSessionDataName.Message(),
 				Pattern: `^\{[a-zA-Z0-9/+=":,._ ]+\}$`,
 			}},
 		},
@@ -57,9 +59,10 @@ func (ml *ManualLogin) SubmitUserInput(ctx context.Context, input map[string]str
 
 	err := json.Unmarshal([]byte(input[LoginStepIDManualSession]), &ml.session)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse session data: %w", err)
+		log.Err(err).Msg("Failed to parse session data")
+		return nil, ErrInvalidSessionData
 	} else if !ml.session.HasAuthKey() || ml.session.Datacenter == 0 || ml.session.ServerAddress == "" {
-		return nil, fmt.Errorf("session data is missing required fields")
+		return nil, ErrInvalidSessionData.AppendMessage(": missing required fields")
 	}
 	err = ml.makeClient(ctx, nil)
 	if err != nil {
